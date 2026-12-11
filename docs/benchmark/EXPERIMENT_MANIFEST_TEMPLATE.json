@@ -90,8 +90,7 @@
     "operator_model_label": {"value": null, "status": "OPEN_NOT_READ_FROM_ENV"},
     "provider_attested_immutable_revision": {"value": null, "status": "unknown_until_response_metadata_or_provider_documentation"},
     "provider_revision_policy": "Never fabricate revisions; mutable aliases remain an explicit limitation.",
-    "pricing": {"value": null, "status": "OPEN_NOT_VERIFIED"},
-    "maximum_cost_usd": {"value": null, "status": "OPEN"}
+    "external_provider_billing_controls": {"value": null, "status": "OPEN_NOT_VERIFIED_BY_MEDHA"}
   },
   "stage_configuration": {
     "planning": {"temperature_source_default": 0.2, "active_temperature": null, "status": "OPEN"},
@@ -100,25 +99,18 @@
     "repair": {"temperature_source_default": 0.2, "active_temperature": null, "status": "OPEN"},
     "synthesis": {"temperature_source_default": 0.2, "active_temperature": null, "status": "OPEN"},
     "deliberation": {"temperature_source": "target specialist temperature", "active_temperature": null, "status": "OPEN"},
-    "input_token_limit_source_default": 12000,
-    "output_token_limit_source_default": 2048,
-    "active_input_token_limit": null,
-    "active_output_token_limit": null,
     "active_provider_request_timeout_seconds": null,
     "provider_sdk_default_timeout_duration": {"value": null, "status": "OPEN_UNAVAILABLE"}
   },
   "resource_policy": {
     "max_llm_calls_per_execution_source_default": 25,
-    "max_tokens_per_execution_source_default": 50000,
     "execution_timeout_seconds_source_default": 180.0,
     "max_retries_source_default": 3,
     "deliberation_timeout_seconds_source_default": 20.0,
-    "max_deliberation_tokens_source_default": 4096,
     "pilot_max_provider_requests": {"value": null, "status": "OPEN_NO_EXPERIMENT_WIDE_CAP_IN_CODE"},
     "pilot_max_duration_seconds": {"value": null, "status": "OPEN_NO_EXPERIMENT_WIDE_DEADLINE_IN_CODE"},
-    "maximum_cost_usd": {"value": null, "status": "OPEN_NO_VERIFIED_PRICING"},
     "default_theoretical_request_ceiling_per_block": 125,
-    "ceiling_explanation": "At source defaults: plan preparation plus four independent arm executions, each with a 25-call budget. This is not a global enforced experiment cap and active environment overrides are OPEN."
+    "ceiling_explanation": "At source defaults: plan preparation plus four independent arm executions, each with a 25-call budget. This is not a global enforced experiment cap and active environment overrides are OPEN. MEDHA does not calculate token usage or dollar cost."
   },
   "design": {
     "proposed_task_blocks": 8,

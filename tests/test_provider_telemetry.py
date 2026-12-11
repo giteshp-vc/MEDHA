@@ -9,10 +9,10 @@ from pydantic import BaseModel
 from core.providers.gemini_client import GeminiClient
 from core.providers.groq_client import GroqClient
 from benchmark.baseline import SingleAgentBaseline
-from models.provider_call import AccountingContext, ProviderCallStatus, ProviderUsageSource
+from models.provider_call import AccountingContext, ProviderCallStatus
 from models.schemas import TaskStatus
 from models.task_models import SubTask, TaskPlan, TaskResult
-from utils.retry import LLMError, LLMTimeoutError, LLMTokenBudgetExceededError
+from utils.retry import LLMError, LLMTimeoutError
 from utils.token_tracker import ProviderCallRecorder, TokenTracker
 
 
@@ -119,11 +119,6 @@ async def test_successful_provider_call_records_effective_config_and_actual_usag
     assert record.timeout_seconds is None
     assert record.timeout_source == "provider_sdk_default"
     assert record.temperature == 0.73
-    assert record.output_token_limit == 61
-    assert record.prompt_tokens == 13
-    assert record.candidate_tokens == 7
-    assert record.total_tokens == 20
-    assert record.usage_source == ProviderUsageSource.PROVIDER_REPORTED
     assert record.execution_id == "exec-trial-task"
     assert record.trial_id == "trial-task"
     assert record.stage == "synthesis"
@@ -228,31 +223,6 @@ async def test_provider_daily_quota_is_classified_separately_from_local_budget()
 
 
 @pytest.mark.asyncio
-async def test_local_trial_budget_rejection_is_not_a_provider_quota_call():
-    sdk_client = MagicMock()
-    sdk_client.aio.models.generate_content = AsyncMock()
-    tracker = TokenTracker(
-        name="local_budget_test",
-        max_input_tokens_per_call=2,
-        essential_token_reserves={},
-    )
-    client = GeminiClient(
-        api_key="mock-key",
-        default_model="mock-model",
-        token_tracker=tracker,
-        client=sdk_client,
-    )
-
-    async with tracker.accounting_session(AccountingContext(trial_id="local-budget")) as scope:
-        async with tracker.task_budget(essential_reserves={}):
-            with pytest.raises(LLMTokenBudgetExceededError):
-                await client.generate_text("this request exceeds the local input limit", max_retries=0)
-
-    sdk_client.aio.models.generate_content.assert_not_awaited()
-    assert scope.provider_calls == []
-
-
-@pytest.mark.asyncio
 async def test_timeout_is_recorded_as_timed_out(monkeypatch):
     async def hang(**kwargs):
         await asyncio.Event().wait()
@@ -298,14 +268,10 @@ async def test_retry_attempts_are_recorded_separately(monkeypatch):
         ProviderCallStatus.FAILED,
         ProviderCallStatus.SUCCEEDED,
     ]
-    assert snapshot.token_usage["total_tokens"] == 19
-    assert snapshot.token_usage["provider_usage_requests"] == 1
-    assert snapshot.token_usage["successful_requests"] == 1
-    assert snapshot.token_usage["failed_requests"] == 1
 
 
 @pytest.mark.asyncio
-async def test_missing_usage_and_model_version_remain_unknown(monkeypatch):
+async def test_model_version_remains_unknown_without_provider_revision(monkeypatch):
     monkeypatch.setattr("core.providers.base.MODEL_VERSION", "unknown")
     client, tracker, _ = _mock_gemini_client(return_value=_response("usage unavailable"))
 
@@ -313,20 +279,10 @@ async def test_missing_usage_and_model_version_remain_unknown(monkeypatch):
 
     record = snapshot.provider_calls[0]
     assert record.model_version is None
-    assert record.prompt_tokens is None
-    assert record.candidate_tokens is None
-    assert record.total_tokens is None
-    assert record.estimated_prompt_tokens is not None
-    assert record.estimated_candidate_tokens == tracker.estimate_tokens("usage unavailable")
-    assert record.estimated_total_tokens == (
-        record.estimated_prompt_tokens + record.estimated_candidate_tokens
-    )
-    assert record.usage_source == ProviderUsageSource.LOCALLY_ESTIMATED
-    assert snapshot.token_usage["usage_source"] == "estimated"
 
 
 @pytest.mark.asyncio
-async def test_sequential_accounting_sessions_do_not_accumulate_previous_trial_usage():
+async def test_sequential_accounting_sessions_keep_provider_calls_separate():
     client, tracker, _ = _mock_gemini_client(
         side_effect=[
             _response("trial one", prompt_tokens=11, candidate_tokens=3, total_tokens=14),
@@ -337,19 +293,15 @@ async def test_sequential_accounting_sessions_do_not_accumulate_previous_trial_u
     _, first = await _run_scoped_text_call(client, tracker, task_id="trial-one")
     _, second = await _run_scoped_text_call(client, tracker, task_id="trial-two")
 
-    assert first.token_usage["total_tokens"] == 14
-    assert second.token_usage["total_tokens"] == 27
     assert [record.trial_id for record in first.provider_calls] == ["trial-one"]
     assert [record.trial_id for record in second.provider_calls] == ["trial-two"]
-    assert tracker.get_summary_sync()["total_tokens"] == 0
 
 
 @pytest.mark.asyncio
 async def test_concurrent_accounting_sessions_are_isolated():
     async def respond(model, contents, config):
         await asyncio.sleep(0.01)
-        tokens = 10 if "trial-a" in contents else 30
-        return _response(contents, prompt_tokens=tokens, candidate_tokens=1, total_tokens=tokens + 1)
+        return _response(contents)
 
     client, tracker, _ = _mock_gemini_client(side_effect=respond)
 
@@ -364,11 +316,8 @@ async def test_concurrent_accounting_sessions_are_isolated():
     results = await asyncio.gather(run_trial("trial-a"), run_trial("trial-b"))
     snapshots = {snapshot.provider_calls[0].trial_id: snapshot for _, snapshot in results}
 
-    assert snapshots["trial-a"].token_usage["total_tokens"] == 11
-    assert snapshots["trial-b"].token_usage["total_tokens"] == 31
     assert snapshots["trial-a"].provider_calls[0].execution_id == "exec-trial-a"
     assert snapshots["trial-b"].provider_calls[0].execution_id == "exec-trial-b"
-    assert tracker.get_summary_sync()["total_tokens"] == 0
 
 
 @pytest.mark.asyncio
@@ -401,6 +350,42 @@ async def test_concurrent_provider_calls_keep_stage_and_agent_attribution_isolat
 
 
 @pytest.mark.asyncio
+async def test_tracker_limits_parallel_provider_requests_across_concurrent_calls():
+    active_requests = 0
+    maximum_active_requests = 0
+
+    async def respond(model, contents, config):
+        nonlocal active_requests, maximum_active_requests
+        active_requests += 1
+        maximum_active_requests = max(maximum_active_requests, active_requests)
+        try:
+            await asyncio.sleep(0.01)
+            return _response(contents)
+        finally:
+            active_requests -= 1
+
+    sdk_client = MagicMock()
+    sdk_client.aio.models.generate_content = AsyncMock(side_effect=respond)
+    tracker = TokenTracker(
+        name="shared_parallel_limit",
+        essential_token_reserves={},
+        max_parallel_requests=1,
+    )
+    client = GeminiClient(api_key="mock-key", client=sdk_client, token_tracker=tracker)
+
+    await asyncio.gather(
+        client.generate_text("parallel call one", max_retries=0),
+        client.generate_text("parallel call two", max_retries=0),
+        client.generate_text("parallel call three", max_retries=0),
+    )
+
+    assert maximum_active_requests == 1
+    assert sdk_client.aio.models.generate_content.await_count == 3
+    summary = await tracker.get_summary()
+    assert summary["successful_requests"] == 3
+
+
+@pytest.mark.asyncio
 async def test_partial_trial_snapshot_preserves_successful_and_failed_call_records():
     class MockServerError(Exception):
         code = 503
@@ -413,7 +398,7 @@ async def test_partial_trial_snapshot_preserves_successful_and_failed_call_recor
 
     client, tracker, sdk = _mock_gemini_client(
         side_effect=[
-            _response("first succeeded", prompt_tokens=8, candidate_tokens=2, total_tokens=10),
+            _response("first succeeded"),
             MockServerError("later failure"),
         ]
     )
@@ -429,8 +414,10 @@ async def test_partial_trial_snapshot_preserves_successful_and_failed_call_recor
         ProviderCallStatus.SUCCEEDED,
         ProviderCallStatus.FAILED,
     ]
-    assert scope.snapshot().token_usage["total_tokens"] == 10
-    assert scope.snapshot().token_usage["failed_requests"] == 1
+    assert [record.status for record in scope.snapshot().provider_calls] == [
+        ProviderCallStatus.SUCCEEDED,
+        ProviderCallStatus.FAILED,
+    ]
     failed = scope.provider_calls[1]
     assert failed.stage == "synthesis"
     assert failed.error_category == "LLMServerError"
@@ -489,11 +476,8 @@ async def test_sequential_baseline_runs_use_client_tracker_and_independent_accou
     assert baseline.tracker is tracker
     assert first.accounting.context.trial_id == "baseline-trial-1"
     assert second.accounting.context.trial_id == "baseline-trial-2"
-    assert first.token_usage["total_tokens"] == 11
-    assert second.token_usage["total_tokens"] == 23
     assert first.accounting.provider_calls[0].trial_id == "baseline-trial-1"
     assert second.accounting.provider_calls[0].trial_id == "baseline-trial-2"
-    assert tracker.get_summary_sync()["total_tokens"] == 0
 
 
 @pytest.mark.asyncio
@@ -521,7 +505,7 @@ async def test_failed_baseline_persists_sanitized_provider_call_record(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_plan_preparation_cost_is_separate_from_planned_trial_execution(
+async def test_plan_preparation_calls_are_separate_from_planned_trial_execution(
     monkeypatch,
 ):
     from core.orchestrator import MedhaOrchestrator
@@ -532,7 +516,7 @@ async def test_plan_preparation_cost_is_separate_from_planned_trial_execution(
         task="Synthesized plan identity",
         subtasks=[SubTask(id="T1", role="Analyst", objective="Analyze task")],
     )
-    client, tracker, _ = _mock_gemini_client(
+    client, _, _ = _mock_gemini_client(
         return_value=_response("plan", prompt_tokens=15, candidate_tokens=4, total_tokens=19)
     )
     orchestrator = MedhaOrchestrator(llm_client=client)
@@ -585,15 +569,12 @@ async def test_plan_preparation_cost_is_separate_from_planned_trial_execution(
     assert frozen.preparation_accounting.context.scope_kind == "plan_preparation"
     assert frozen.preparation_accounting.context.trial_id is None
     assert frozen.preparation_accounting.context.treatment_id is None
-    assert frozen.preparation_accounting.token_usage["total_tokens"] == 19
     assert len(frozen.preparation_accounting.provider_calls) == 1
     assert frozen.preparation_accounting.provider_calls[0].stage == "planning"
     assert result.accounting.context.scope_kind == "trial_execution"
     assert result.accounting.context.trial_id == "trial-b"
-    assert result.accounting.token_usage["total_tokens"] == 0
     assert result.accounting.provider_calls == []
     assert result.execution_id != frozen.preparation_accounting.context.execution_id
-    assert tracker.get_summary_sync()["total_tokens"] == 0
 
 
 @pytest.mark.asyncio
@@ -619,7 +600,6 @@ async def test_failed_plan_preparation_persists_calls_collected_before_failure(m
     with pytest.raises(ValueError, match="synthetic plan validation failure") as raised:
         await orchestrator.prepare_frozen_plan("Task whose planning fails")
 
-    assert raised.value.preparation_accounting.token_usage["total_tokens"] == 6
     assert len(raised.value.preparation_accounting.provider_calls) == 1
     assert saved_records[0]["status"] == "FAILED"
     assert len(saved_records[0]["metadata"]["provider_calls"]) == 1
@@ -668,8 +648,6 @@ async def test_groq_structured_format_fallback_records_each_wire_attempt():
         ProviderCallStatus.SUCCEEDED,
     ]
     assert scope.provider_calls[1].temperature == 0.4
-    assert scope.provider_calls[1].output_token_limit == 48
-    assert scope.provider_calls[1].usage_source == ProviderUsageSource.PROVIDER_REPORTED
     serialized = json.dumps([record.model_dump(mode="json") for record in scope.provider_calls])
     assert "mock-secret" not in serialized
     assert "safe structured request" not in serialized

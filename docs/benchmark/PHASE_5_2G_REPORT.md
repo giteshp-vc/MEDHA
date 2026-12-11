@@ -29,7 +29,7 @@ Automated completeness, pitfall, uncertainty, and evidence-language metrics are 
 
 ## Resource and Compatibility Policy
 
-Use `AccountingSnapshot` for tokens and total/failed request counters; provider-call records supply per-call settings and retry/fallback detail. Dropped records make effective configuration incomplete; retries/fallbacks from records are lower bounds. Shared plan cost is incurred once and reported separately from B/C/D end-to-end comparison allocation. Actual pricing, active provider/model, explicit timeout, monetary ceiling, experiment-wide request cap, and maximum experiment duration remain OPEN. Current code has per-execution limits but no global experiment request/wall-clock cap.
+Provider-call records supply request status, per-call settings, and retry/fallback detail. Dropped records make effective configuration incomplete; retries/fallbacks from records are lower bounds. MEDHA does not collect token usage or calculate dollar costs; check provider billing externally. Active provider/model, explicit timeout, experiment-wide request cap, and maximum experiment duration remain OPEN. Current code has per-execution limits but no global experiment request/wall-clock cap.
 
 Effective configuration comparisons are stage-aware. Reviewer `0.1` is compared with reviewers; specialist/synthesis `0.2` with their corresponding stages. D-only deliberation timeout is treatment-specific. Known common-stage differences reject comparison; missing stages, snapshots, or dropped-call completeness produce indeterminate compatibility. Missing immutable provider revision and provider-default timeout duration are explicit limitations, not fabricated equality.
 

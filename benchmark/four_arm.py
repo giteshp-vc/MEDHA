@@ -43,9 +43,6 @@ _REQUIRED_CONFIGURATION = (
     "provider",
     "model",
     "temperature",
-    "input_token_limit",
-    "output_token_limit",
-    "task_token_budget",
     "call_budget",
 )
 _CSV_FIELDS = (
@@ -65,8 +62,6 @@ _CSV_FIELDS = (
     "evidence_quality_missing_count", "factual_correctness_eligible_count",
     "factual_correctness_missing_count", "verification_eligible_count",
     "verification_missing_count", "metric_attempt_count", "metric_missing_count",
-    "input_tokens", "output_tokens", "total_tokens", "provider_reported_total_tokens",
-    "estimated_total_tokens", "usage_source",
     "provider_request_count", "failed_provider_request_count", "retry_count",
         "provider_failure_count", "fallback_request_count", "provider_timeout_count",
         "provider_timeout_count_is_lower_bound", "timed_out_count",
@@ -74,10 +69,9 @@ _CSV_FIELDS = (
         "provider_failure_count_is_lower_bound", "provider_request_count_source",
         "failed_provider_request_count_source", "provider_request_count_is_lower_bound",
         "failed_provider_request_count_is_lower_bound",
-        "usage_complete", "usage_completeness", "compatibility_status", "compatibility_limitations",
+        "compatibility_status", "compatibility_limitations",
     "compatibility_exclusion_reason", "metric_eligibility", "metric_missingness_reasons",
-    "telemetry_complete", "dropped_provider_call_records", "plan_preparation_cost_usd",
-    "trial_execution_cost_usd", "end_to_end_cost_usd", "cost_provenance",
+    "telemetry_complete", "dropped_provider_call_records",
     "configuration_compatible", "answer",
 )
 
@@ -121,97 +115,6 @@ def _provider_records(value: Any, accounting: Optional[AccountingSnapshot]) -> l
         except (TypeError, ValueError):
             continue
     return result
-
-
-def _cost_for(
-    token_usage: dict[str, Any],
-    provider_configuration: dict[str, Any],
-    pricing: dict[str, dict[str, float]],
-) -> dict[str, Any]:
-    provider = provider_configuration.get("provider")
-    model = provider_configuration.get("model")
-    price = pricing.get(f"{provider}:{model}") or pricing.get(str(provider))
-    usage_source = str(token_usage.get("usage_source") or "unknown").lower()
-    input_tokens = token_usage.get("prompt_tokens")
-    output_tokens = token_usage.get("candidate_tokens")
-    if price is None:
-        return {"amount_usd": None, "status": "unknown", "usage_source": usage_source,
-                "reason": "No provider/model pricing was configured."}
-    if input_tokens is None or output_tokens is None:
-        return {"amount_usd": None, "status": "unknown", "usage_source": usage_source,
-                "reason": "Separate input and output token usage is unavailable."}
-    if "input_per_million_usd" not in price or "output_per_million_usd" not in price:
-        return {"amount_usd": None, "status": "unknown", "usage_source": usage_source,
-                "reason": "Pricing must explicitly define input and output rates."}
-    if usage_source in {"estimated", "mixed"}:
-        return {
-            "amount_usd": None,
-            "status": usage_source,
-            "usage_source": usage_source,
-            "estimated_total_tokens": token_usage.get("estimated_tokens_without_usage"),
-            "reason": (
-                "Estimated token usage lacks an input/output split; a dollar amount cannot be priced."
-                if usage_source == "estimated"
-                else "Mixed usage includes estimated tokens without an input/output split; a complete dollar amount cannot be priced."
-            ),
-        }
-    if usage_source != "provider":
-        return {
-            "amount_usd": None,
-            "status": "unknown",
-            "usage_source": usage_source,
-            "reason": "Token usage provenance is unknown.",
-        }
-    amount = (
-        input_tokens * price["input_per_million_usd"]
-        + output_tokens * price["output_per_million_usd"]
-    ) / 1_000_000
-    status = "actual"
-    return {
-        "amount_usd": round(amount, 10) if status != "unknown" else None,
-        "status": status,
-        "usage_source": usage_source,
-        "reason": "Explicit provider/model pricing applied to accounting-snapshot token usage."
-        if status != "unknown" else "Token usage provenance is unknown.",
-    }
-
-
-def _sum_costs(costs: Iterable[dict[str, Any]], *, shared_once: bool = False) -> dict[str, Any]:
-    selected = list(costs)
-    provenance_counts = dict(Counter(
-        str(cost.get("status", "unknown")) for cost in selected
-    ))
-    known_amounts = [
-        float(cost["amount_usd"])
-        for cost in selected
-        if cost.get("amount_usd") is not None
-    ]
-    unknown_count = len(selected) - len(known_amounts)
-    known_subtotal = round(sum(known_amounts), 10) if known_amounts else None
-    unknown = [cost for cost in selected if cost.get("amount_usd") is None]
-    if unknown:
-        return {
-            "amount_usd": None,
-            "status": "unknown",
-            "known_subtotal_usd": known_subtotal,
-            "known_cost_count": len(known_amounts),
-            "unknown_cost_count": unknown_count,
-            "provenance_counts": provenance_counts,
-            "reason": "At least one component cost is unknown.",
-            "shared_preparation_counted_once": shared_once,
-        }
-    statuses = set(provenance_counts)
-    status = next(iter(statuses)) if len(statuses) == 1 else "mixed" if statuses else "unknown"
-    return {
-        "amount_usd": known_subtotal,
-        "known_subtotal_usd": known_subtotal,
-        "known_cost_count": len(known_amounts),
-        "unknown_cost_count": 0,
-        "provenance_counts": provenance_counts,
-        "status": status,
-        "reason": "Sum of explicitly priced accounting snapshots.",
-        "shared_preparation_counted_once": shared_once,
-    }
 
 
 def _version_snapshot() -> tuple[Optional[str], Optional[str], Optional[bool], dict[str, Optional[str]]]:
@@ -337,7 +240,6 @@ class FourArmBenchmark:
                 python_version=sys.version.split()[0],
                 dependency_versions=dependencies,
                 provider_configuration=raw,
-                pricing_configuration=self.evaluator.pricing,
                 runtime_configuration={
                     "max_retries": settings.MAX_RETRIES,
                     "initial_retry_delay": settings.INITIAL_RETRY_DELAY,
@@ -350,17 +252,10 @@ class FourArmBenchmark:
                     "max_claims_per_task": settings.MAX_CLAIMS_PER_TASK,
                     "review_batch_size": settings.REVIEW_BATCH_SIZE,
                     "max_repair_claims_per_iteration": settings.MAX_REPAIR_CLAIMS_PER_ITERATION,
-                    "max_tokens_per_task": settings.MAX_TOKENS_PER_TASK,
-                    "max_input_tokens_per_call": settings.MAX_INPUT_TOKENS_PER_CALL,
-                    "max_output_tokens_per_call": settings.MAX_OUTPUT_TOKENS_PER_CALL,
-                    "claim_extraction_token_reserve": settings.CLAIM_EXTRACTION_TOKEN_RESERVE,
-                    "verification_token_reserve": settings.VERIFICATION_TOKEN_RESERVE,
-                    "synthesis_token_reserve": settings.SYNTHESIS_TOKEN_RESERVE,
                     "max_deliberation_rounds": settings.MAX_DELIBERATION_ROUNDS,
                     "max_exchanges_per_claim": settings.MAX_EXCHANGES_PER_CLAIM,
                     "max_deliberation_messages": settings.MAX_DELIBERATION_MESSAGES,
                     "max_deliberation_messages_per_agent": settings.MAX_DELIBERATION_MESSAGES_PER_AGENT,
-                    "max_deliberation_tokens": settings.MAX_DELIBERATION_TOKENS,
                     "deliberation_timeout_seconds": settings.DELIBERATION_TIMEOUT_SECONDS,
                 },
                 treatment_configuration={
@@ -378,7 +273,6 @@ class FourArmBenchmark:
                 },
                 synthesis_configuration={
                     "enabled": preset.policy.synthesis_enabled,
-                    "token_reserve": settings.SYNTHESIS_TOKEN_RESERVE,
                 },
                 scoring_version="medha-heuristic-v1",
                 dataset_hash=dataset_hash,
@@ -434,11 +328,6 @@ class FourArmBenchmark:
                 frozen_plan = None
             block.plan_preparation_duration_seconds = round(time.perf_counter() - preparation_started, 6)
             block.plan_preparation_error_category = _safe_error_category(preparation_error)
-            plan_cost = self._snapshot_cost(
-                block.plan_preparation_accounting,
-                raw_configurations["MEDHA"],
-            ) if block.plan_preparation_accounting else self._unknown_cost("Planning accounting unavailable.")
-
             for repetition_index in range(repetitions):
                 planned_order = list(balanced_sequence(block_index, repetition_index, repetitions))
                 schedule = BenchmarkSchedule(
@@ -468,7 +357,6 @@ class FourArmBenchmark:
                         planned_order=planned_order,
                         actual_order=schedule.actual_order,
                         frozen_plan=frozen_plan,
-                        plan_cost=plan_cost,
                         raw_configurations=raw_configurations,
                         compatibility_differences=differences,
                         experiment_id=experiment_id,
@@ -500,19 +388,11 @@ class FourArmBenchmark:
         )
         self._apply_effective_configuration_compatibility(experiment, differences)
         operational_aggregates, comparative_aggregates, aggregate = self._aggregate(experiment)
-        actual_costs = []
-        for block in experiment.task_blocks:
-            if block.plan_preparation_accounting is not None:
-                actual_costs.append(self._snapshot_cost(
-                    block.plan_preparation_accounting, raw_configurations["MEDHA"]
-                ))
-            actual_costs.extend(trial.result.trial_execution_cost for trial in block.trials)
         result = BenchmarkEvaluationResult(
             experiment=experiment,
             aggregate_results=aggregate,
             operational_aggregates=operational_aggregates,
             comparative_aggregates=comparative_aggregates,
-            actual_experiment_cost=_sum_costs(actual_costs, shared_once=True),
             export_paths={"json": str(json_path), "csv": str(csv_path)},
         )
         output_root.mkdir(parents=True, exist_ok=True)
@@ -526,7 +406,7 @@ class FourArmBenchmark:
         initial_differences: dict[str, Any],
     ) -> None:
         profile_fields = (
-            "provider", "model", "temperature", "input_token_limit", "output_token_limit",
+            "provider", "model", "temperature",
             "timeout_source", "timeout_seconds",
         )
         known_stages = {
@@ -560,8 +440,6 @@ class FourArmBenchmark:
                 "provider": call.provider,
                 "model": call.model,
                 "temperature": call.temperature,
-                "input_token_limit": call.input_token_limit,
-                "output_token_limit": call.output_token_limit,
                 "timeout_source": call.timeout_source or "unavailable",
             }
             if profile["timeout_source"] == "explicit_request":
@@ -597,7 +475,7 @@ class FourArmBenchmark:
                 BenchmarkArm.BASELINE.value if arm_name == BenchmarkArm.BASELINE.value else
                 BenchmarkArm.FULL_MEDHA.value
             ].provider_configuration
-            required_fields = ("provider", "model", "input_token_limit")
+            required_fields = ("provider", "model")
             missing_fields = []
             for name in required_fields:
                 configured = declared.get(name)
@@ -609,14 +487,6 @@ class FourArmBenchmark:
                         "configured": configured,
                         "effective": effective,
                     }
-            configured_output = declared.get("output_token_limit")
-            if call.output_token_limit is None or configured_output in (None, "", "unknown"):
-                missing_fields.append("output_token_limit")
-            elif call.output_token_limit > configured_output:
-                differences[f"{assessment_prefix}.{stage}.output_token_limit"] = {
-                    "configured_maximum": configured_output,
-                    "effective": call.output_token_limit,
-                }
             if call.temperature is None:
                 missing_fields.append("temperature")
             if profile["timeout_source"] == "unavailable":
@@ -943,37 +813,23 @@ class FourArmBenchmark:
         return assessments, limitations
 
     @staticmethod
-    def _unknown_cost(reason: str) -> dict[str, Any]:
-        return {"amount_usd": None, "status": "unknown", "usage_source": "unknown", "reason": reason}
-
-    def _snapshot_cost(self, snapshot: AccountingSnapshot, configuration: dict[str, Any]) -> dict[str, Any]:
-        return _cost_for(snapshot.token_usage, configuration, self.evaluator.pricing)
-
-    @staticmethod
     def _provider_request_counts(
         accounting: Optional[AccountingSnapshot],
         provider_calls: list[ProviderCallRecord],
         dropped_records: int = 0,
     ) -> dict[str, Any]:
-        usage = accounting.token_usage if accounting is not None else {}
         dropped = max(
             dropped_records,
             accounting.dropped_provider_call_records if accounting is not None else 0,
         )
 
-        def count(name: str, record_value: int) -> tuple[Optional[int], str, bool]:
-            snapshot_value = usage.get(name)
-            if snapshot_value is not None:
-                return int(snapshot_value), "accounting_snapshot", False
+        def count(record_value: int) -> tuple[Optional[int], str, bool]:
             if provider_calls:
                 return int(record_value), "provider_call_records", bool(dropped or accounting is None)
             return None, "unavailable", False
 
-        requests, request_source, requests_lower_bound = count(
-            "total_requests", len(provider_calls)
-        )
+        requests, request_source, requests_lower_bound = count(len(provider_calls))
         failures, failure_source, failures_lower_bound = count(
-            "failed_requests",
             sum(str(call.status).upper() != "SUCCEEDED" for call in provider_calls),
         )
         return {
@@ -998,7 +854,6 @@ class FourArmBenchmark:
         planned_order: list[str],
         actual_order: list[str],
         frozen_plan: Optional[FrozenTaskPlan],
-        plan_cost: dict[str, Any],
         raw_configurations: dict[str, dict[str, Any]],
         compatibility_differences: dict[str, Any],
         experiment_id: str,
@@ -1105,18 +960,7 @@ class FourArmBenchmark:
                 "reviewed_claim_count": reviewed_count,
                 "repair_attempt_count": len(repair_history) if isinstance(repair_history, list) else None,
             }
-        token_usage = accounting.token_usage if accounting is not None else _read_attr(result_value, "token_usage", {})
-        token_usage = token_usage if isinstance(token_usage, dict) else {}
         raw_config = raw_configurations["BASELINE" if arm is BenchmarkArm.BASELINE else "MEDHA"]
-        trial_cost = self._snapshot_cost(accounting, raw_config) if accounting is not None else self._unknown_cost(
-            "Trial accounting snapshot unavailable."
-        )
-        if arm is BenchmarkArm.BASELINE:
-            preparation_cost = {"amount_usd": 0.0, "status": "not_applicable", "usage_source": "none"}
-            end_to_end = trial_cost
-        else:
-            preparation_cost = plan_cost
-            end_to_end = _sum_costs((plan_cost, trial_cost), shared_once=True)
         evaluated = self.evaluator.evaluate_answer(
             task_id=task_id,
             domain=str(case.get("domain", "unknown")),
@@ -1124,7 +968,7 @@ class FourArmBenchmark:
             prompt=task,
             answer=answer,
             duration=duration,
-            token_usage=token_usage,
+            api_request_count=len(provider_calls),
             reference_criteria=list(case.get("reference_criteria", [])),
             known_pitfalls=list(case.get("known_pitfalls", [])),
             verification_stats=verification,
@@ -1230,10 +1074,6 @@ class FourArmBenchmark:
             verification_metrics=verification_metrics,
             provider_call_records=provider_calls,
             accounting=accounting,
-            cost=end_to_end,
-            plan_preparation_cost=preparation_cost,
-            trial_execution_cost=trial_cost,
-            end_to_end_cost=end_to_end,
             telemetry_complete=accounting is not None and accounting.dropped_provider_call_records == 0,
             dropped_provider_call_records=(accounting.dropped_provider_call_records if accounting else 0),
             configuration=snapshot,
@@ -1275,9 +1115,6 @@ class FourArmBenchmark:
                 "provider_request_count": operational["provider_request_count"]["value"],
                 "provider_failure_count": operational["failed_provider_request_count"]["value"],
                 "retry_count": operational["retry_count"]["value"],
-                "input_tokens": operational["tokens"]["input_tokens"]["value"],
-                "output_tokens": operational["tokens"]["output_tokens"]["value"],
-                "total_tokens": operational["tokens"]["total_tokens"]["value"],
                 "average_latency_seconds": operational["latency"]["average_seconds"],
                 "comparative_success_rate": comparative["success_rate"],
                 "metrics": comparative["answer_quality_metrics"],
@@ -1333,53 +1170,12 @@ class FourArmBenchmark:
             else None
             for result in arm_results
         ]
-        token_keys = {
-            "input_tokens": "prompt_tokens",
-            "output_tokens": "candidate_tokens",
-            "total_tokens": "accounted_total_tokens",
-            "provider_reported_total_tokens": "total_tokens",
-            "estimated_tokens": "estimated_tokens_without_usage",
-        }
-        token_aggregates = {}
-        for name, key in token_keys.items():
-            token_aggregates[name] = summarize([
-                int(result.accounting.token_usage.get(key, 0) or 0)
-                if result.accounting is not None and key in result.accounting.token_usage
-                else None
-                for result in arm_results
-            ], "accounting snapshot unavailable")
         snapshot_values = [result.accounting for result in arm_results]
         dropped_records = summarize([
             snapshot.dropped_provider_call_records if snapshot is not None else None
             for snapshot in snapshot_values
         ], "dropped-record count unavailable without accounting snapshot")
-        usage_sources: dict[str, int] = {}
-        for result in arm_results:
-            source = (
-                str(result.accounting.token_usage.get("usage_source", "unknown"))
-                if result.accounting is not None
-                else "unavailable"
-            )
-            usage_sources[source] = usage_sources.get(source, 0) + 1
-
         durations = [result.duration_seconds for result in arm_results if result.duration_seconds is not None]
-        def summarize_costs(field_name: str) -> dict[str, Any]:
-            costs = [getattr(result, field_name) for result in arm_results]
-            known_costs = [cost["amount_usd"] for cost in costs if cost.get("amount_usd") is not None]
-            unknown_cost_count = len(costs) - len(known_costs)
-            provenance_counts: dict[str, int] = {}
-            for cost in costs:
-                provenance = str(cost.get("status", "unknown"))
-                provenance_counts[provenance] = provenance_counts.get(provenance, 0) + 1
-            return {
-                "amount_usd": sum(known_costs) if costs and not unknown_cost_count else None,
-                "known_subtotal_usd": sum(known_costs) if known_costs else None,
-                "attempt_count": attempt_count,
-                "known_cost_count": len(known_costs),
-                "unknown_cost_count": unknown_cost_count,
-                "provenance_counts": provenance_counts,
-                "uncertainty_reason": "one or more trial costs are unknown" if unknown_cost_count else None,
-            }
 
         any_dropped_records = any(
             max(
@@ -1463,26 +1259,10 @@ class FourArmBenchmark:
                 else None
                 for result in arm_results
             ], "provider-call records unavailable"),
-            "tokens": token_aggregates,
-            "usage_source_counts": usage_sources,
-            "usage_completeness": {
-                "complete_attempt_count": sum(result.telemetry_complete for result in arm_results),
-                "incomplete_attempt_count": sum(not result.telemetry_complete for result in arm_results),
-                "provider_usage_requests": sum(
-                    int(result.accounting.token_usage.get("provider_usage_requests", 0) or 0)
-                    for result in arm_results if result.accounting is not None
-                ) if all(result.accounting is not None for result in arm_results) and arm_results else None,
-                "estimated_usage_requests": sum(
-                    int(result.accounting.token_usage.get("estimated_usage_requests", 0) or 0)
-                    for result in arm_results if result.accounting is not None
-                ) if all(result.accounting is not None for result in arm_results) and arm_results else None,
-            },
             "dropped_provider_call_records": dropped_records,
             "telemetry_complete_attempt_count": sum(result.telemetry_complete for result in arm_results),
             "telemetry_incomplete_attempt_count": sum(not result.telemetry_complete for result in arm_results),
             "any_provider_call_records_dropped": any_dropped_records,
-            "trial_execution_cost": summarize_costs("trial_execution_cost"),
-            "end_to_end_comparison_cost": summarize_costs("end_to_end_cost"),
             "quality_eligible_attempt_count": sum(result.quality_eligible for result in arm_results),
         }
 
@@ -1630,7 +1410,6 @@ class FourArmBenchmark:
             for block in experiment.task_blocks:
                 for trial in block.trials:
                     result = trial.result
-                    usage = result.accounting.token_usage if result.accounting else {}
                     metrics = result.metrics
                     calls = result.provider_call_records
                     request_counts = FourArmBenchmark._provider_request_counts(
@@ -1676,12 +1455,6 @@ class FourArmBenchmark:
                         "metric_eligible_samples": sum(item.eligible_sample_count for item in metrics.values()),
                         "metric_attempt_count": sum(item.attempt_count for item in metrics.values()),
                         "metric_missing_count": sum(item.missing_count for item in metrics.values()),
-                        "input_tokens": usage.get("prompt_tokens"),
-                        "output_tokens": usage.get("candidate_tokens"),
-                        "total_tokens": usage.get("accounted_total_tokens", usage.get("total_tokens")),
-                        "provider_reported_total_tokens": usage.get("total_tokens"),
-                        "estimated_total_tokens": usage.get("estimated_tokens_without_usage"),
-                        "usage_source": usage.get("usage_source", "unknown"),
                         "provider_request_count": request_counts["total_requests"],
                         "failed_provider_request_count": request_counts["failed_requests"],
                         "provider_request_count_source": request_counts["request_count_source"],
@@ -1717,12 +1490,6 @@ class FourArmBenchmark:
                                 result.accounting.dropped_provider_call_records,
                             )
                         ),
-                        "usage_complete": result.telemetry_complete,
-                        "usage_completeness": json.dumps({
-                            "provider_usage_requests": usage.get("provider_usage_requests"),
-                            "estimated_usage_requests": usage.get("estimated_usage_requests"),
-                            "accounting_available": result.accounting is not None,
-                        }, sort_keys=True),
                         "compatibility_status": compatibility.compatibility_status if compatibility else "INDETERMINATE",
                         "compatibility_limitations": json.dumps(
                             compatibility.compatibility_limitations if compatibility else [],
@@ -1743,10 +1510,6 @@ class FourArmBenchmark:
                         "metric_missingness_reasons": json.dumps(metric_missingness, sort_keys=True),
                         "telemetry_complete": result.telemetry_complete,
                         "dropped_provider_call_records": result.dropped_provider_call_records,
-                        "plan_preparation_cost_usd": result.plan_preparation_cost.get("amount_usd"),
-                        "trial_execution_cost_usd": result.trial_execution_cost.get("amount_usd"),
-                        "end_to_end_cost_usd": result.end_to_end_cost.get("amount_usd"),
-                        "cost_provenance": result.end_to_end_cost.get("status"),
                         "configuration_compatible": result.configuration.compatible if result.configuration else False,
                         "answer": result.answer,
                     }

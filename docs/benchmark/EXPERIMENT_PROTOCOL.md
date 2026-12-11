@@ -47,8 +47,8 @@ All arms receive the exact same user prompt. No arm-specific rewriting is permit
 | Completeness, pitfall avoidance, uncertainty, lexical evidence proxy | Existing automated heuristics | Successful nonempty outputs only; missing denominator stays null | Exploratory only; never factual accuracy |
 | Evidence support / unsupported claims | Reviewer/ledger statuses | Report trial means and pooled counts over reviewed claims; exclude unreviewed claims from pooled denominator; A is N/A | Internal verification, not independent factual scoring |
 | Latency | End-to-end trial duration; planning reported separately | All attempted trials; report missing count and schedule position | Operational secondary |
-| Requests, retries, tokens | Accounting snapshot for total/failed request and token counters; call records for retry/fallback/stage detail | Report usage provenance and lower-bound flags when records are truncated | Resource secondary |
-| Dollar cost | Explicit provider/model prices × separable provider-reported input/output usage | Unknown, incomplete, estimated-only, or inseparable mixed usage remains null | OPEN until pricing is verified |
+| Requests and retries | Provider-call records for request, retry, fallback, and stage detail | Report lower-bound flags when records are truncated | Resource secondary |
+| Token usage and dollar cost | Not calculated or reported by MEDHA | Use provider billing consoles for actual charges | Outside application telemetry |
 
 Do not infer factual correctness from lexical matching, reviewer acceptance alone, or agent agreement. Human scores are external to the current evaluator and must be keyed by blinded response ID, not arm ID.
 
@@ -62,13 +62,13 @@ The four orders are A-B-D-C, B-C-A-D, C-D-B-A, and D-A-C-B. Record planned and a
 
 Provider retries are the SDK/client retry policy and are part of the same arm trial; each transport attempt remains in telemetry. Do not rerun a failed arm as a replacement. Preserve the original failed trial and any later explicitly authorized rerun as a separate trial ID. A missing arm makes that block incomplete for paired/comparative summaries; retain all operational records and mark the missing arm reason.
 
-Stop before the next arm/block on provider quota/billing exhaustion, an unexpected known configuration mismatch, nonzero dropped provider-call records, missing accounting snapshot, or a request/token ceiling being reached. Preserve completed trials. Do not silently continue with a partially compatible or truncated experiment. The evaluator does not provide durable mid-run checkpoint/resume; this is a pilot risk and requires an operator to retain logs and stop safely.
+Stop before the next arm/block on provider quota/billing exhaustion, an unexpected known configuration mismatch, nonzero dropped provider-call records, or a request ceiling being reached. Preserve completed trials. Do not silently continue with a partially compatible or truncated experiment. The evaluator does not provide durable mid-run checkpoint/resume; this is a pilot risk and requires an operator to retain logs and stop safely.
 
 ## Resource and Cost Policy
 
-The accounting snapshot is authoritative for input/output/total and estimated tokens, plus total/failed requests. Provider-call records provide retry/fallback and per-call configuration/status; they are not added to snapshot totals. Retry/fallback counts are lower bounds if records were dropped. Planning is incurred once per task block. Report actual experiment expenditure as planner setup once plus each arm's execution; report B/C/D end-to-end comparisons with the shared plan cost attached once per comparison, clearly labeled as allocated shared setup, not repeated actual charges.
+Provider-call records are the source for request status, retries/fallbacks, stage, and per-call configuration. Retained-record counts are lower bounds if records were dropped. MEDHA does not calculate token usage or dollar cost; review provider billing externally.
 
-Current code defaults include 25 provider calls per task execution, 50,000 local task tokens, 12,000 input tokens/call, 2,048 output tokens/call, 180-second planned specialist execution deadline, and 20-second deliberation timeout. Active `.env` overrides were not read; freeze actual values locally before authorization. At defaults, a block can consume up to five per-execution call budgets (one plan preparation plus four arms), or 125 calls; this is a theoretical per-block ceiling, not an experiment-wide enforced cap. The code has no global experiment request cap or wall-clock cap. Active monetary pricing and maximum spend are OPEN; no cost should be inferred.
+Current code defaults include 25 provider calls per task execution, a 180-second planned specialist execution deadline, and a 90-second deliberation timeout. Freeze active settings locally before authorization. At defaults, a block can consume up to five per-execution call budgets (one plan preparation plus four arms), or 125 calls; this is a theoretical per-block ceiling, not an experiment-wide enforced cap. The code has no global experiment request cap or wall-clock cap.
 
 The optional `PROVIDER_REQUEST_TIMEOUT_SECONDS` can be set explicitly; blank uses the provider SDK default. SDK default timeout duration and immutable model revision may be unavailable. Record them as unavailable limitations, not equalities. Never log credentials.
 

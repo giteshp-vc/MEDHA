@@ -15,13 +15,6 @@ class ProviderCallStatus(str, Enum):
     CANCELLED = "CANCELLED"
 
 
-class ProviderUsageSource(str, Enum):
-    PROVIDER_REPORTED = "PROVIDER_REPORTED"
-    LOCALLY_ESTIMATED = "LOCALLY_ESTIMATED"
-    MIXED = "MIXED"
-    UNAVAILABLE = "UNAVAILABLE"
-
-
 class AccountingContext(BaseSchema):
     """Optional non-benchmark-specific attribution for a bounded accounting scope."""
 
@@ -57,19 +50,10 @@ class ProviderCallRecord(BaseSchema):
     model: Optional[str] = None
     model_version: Optional[str] = None
     temperature: Optional[float] = None
-    input_token_limit: Optional[int] = None
-    output_token_limit: Optional[int] = None
     timeout_seconds: Optional[float] = None
     timeout_source: str = "unavailable"
     request_timestamp: str = Field(default_factory=utcnow_iso)
     duration_seconds: Optional[float] = None
-    prompt_tokens: Optional[int] = None
-    candidate_tokens: Optional[int] = None
-    total_tokens: Optional[int] = None
-    estimated_prompt_tokens: Optional[int] = None
-    estimated_candidate_tokens: Optional[int] = None
-    estimated_total_tokens: Optional[int] = None
-    usage_source: ProviderUsageSource = ProviderUsageSource.UNAVAILABLE
     status: ProviderCallStatus = ProviderCallStatus.IN_PROGRESS
     error_category: Optional[str] = None
     http_status_code: Optional[int] = None
@@ -79,10 +63,9 @@ class ProviderCallRecord(BaseSchema):
 
 
 class AccountingSnapshot(BaseSchema):
-    """Bounded resource snapshot for plan preparation or one planned execution."""
+    """Bounded provider request snapshot for one execution stage."""
 
     context: AccountingContext
     duration_seconds: float
-    token_usage: Dict[str, Any] = Field(default_factory=dict)
     provider_calls: List[ProviderCallRecord] = Field(default_factory=list)
     dropped_provider_call_records: int = 0

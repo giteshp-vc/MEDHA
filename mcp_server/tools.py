@@ -104,7 +104,6 @@ async def run_medha_task_impl(
         },
         "verification_report": rep,
         "retrieval_diagnostics": result.retrieval_diagnostics,
-        "token_usage": result.token_usage,
         "unresolved_questions": result.unresolved_questions,
     }
 

@@ -13,6 +13,7 @@ from benchmark.evaluator import BenchmarkEvaluator
 from config import settings
 from config.settings import BENCHMARK_DIR, LLM_PROVIDER, validate_settings
 from core.orchestrator import MedhaOrchestrator
+from models.execution_policy import ExecutionMode
 from storage.workspace import cleanup_stale_workspaces
 from utils.privacy import storage_mode_context
 from utils.logger import get_logger
@@ -121,9 +122,6 @@ def _safe_reference_identifier(value: Any) -> Optional[str]:
 
 
 def _print_deliberation_diagnostics(summary: dict) -> None:
-    def token_value(value: Any) -> str:
-        return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else "N/A"
-
     reason = _safe_diagnostic_label(summary.get("termination_reason"))
     print(
         "Deliberation: "
@@ -135,17 +133,13 @@ def _print_deliberation_diagnostics(summary: dict) -> None:
         f"exchanges={summary.get('exchange_count', 0)}, "
         f"completed_exchanges={summary.get('completed_exchange_count', 0)}, "
         f"completed_rounds={summary.get('completed_round_count', 0)}, "
-        f"messages={summary.get('total_messages', 0)}, "
-        f"cumulative_tokens={summary.get('total_tokens', 'N/A')}, "
-        f"token_source={_safe_diagnostic_label(summary.get('token_usage_source'))}"
+        f"messages={summary.get('total_messages', 0)}"
     )
     for round_record in summary.get("rounds", []):
         print(
             f"  Deliberation round {round_record.get('round_number', '?')}: "
             f"exchanges={round_record.get('exchange_count', 0)}, "
             f"messages={round_record.get('message_count', 0)}, "
-            f"incremental_tokens={round_record.get('incremental_tokens', 'N/A')}, "
-            f"cumulative_tokens={round_record.get('cumulative_tokens', 'N/A')}, "
             f"completed={'yes' if round_record.get('completed') else 'no'}, "
             f"termination={_safe_diagnostic_label(round_record.get('termination_reason'))}"
         )
@@ -155,14 +149,7 @@ def _print_deliberation_diagnostics(summary: dict) -> None:
             f"type={_safe_diagnostic_label(exchange.get('trigger_type'))}, "
             f"claim_ref={_safe_diagnostic_label(exchange.get('claim_reference'))}, "
             f"related_claim_refs={','.join(filter(None, (_safe_diagnostic_label(ref) for ref in exchange.get('related_claim_references', [])))) or 'none'}, "
-            f"source_refs={','.join(filter(None, (_safe_reference_identifier(ref) for ref in exchange.get('source_references', [])))) or 'redacted/none'}, "
-            f"tracker_delta={token_value(exchange.get('tracker_accounted_token_delta'))}, "
-            f"estimated_delta={token_value(exchange.get('tracker_estimated_token_delta'))}, "
-            f"reserved_input={token_value(exchange.get('estimated_input_tokens'))}, "
-            f"reserved_output={token_value(exchange.get('reserved_output_tokens'))}, "
-            f"provider_usage=({token_value(exchange.get('provider_prompt_tokens'))}/"
-            f"{token_value(exchange.get('provider_candidate_tokens'))}/"
-            f"{token_value(exchange.get('provider_total_tokens'))})"
+            f"source_refs={','.join(filter(None, (_safe_reference_identifier(ref) for ref in exchange.get('source_references', [])))) or 'redacted/none'}"
         )
         for attempt in exchange.get("attempts", []):
             code = attempt.get("provider_error_code")
@@ -174,13 +161,6 @@ def _print_deliberation_diagnostics(summary: dict) -> None:
                 f"retry={attempt.get('retry_number', 0)}/"
                 f"{attempt.get('max_retry_attempts', '?')}, "
                 f"status={_safe_diagnostic_label(attempt.get('status'))}, "
-                f"reserved=({token_value(attempt.get('reserved_input_tokens'))}/"
-                f"{token_value(attempt.get('reserved_output_tokens'))}/"
-                f"{token_value(attempt.get('reserved_total_tokens'))}), "
-                f"provider_usage=({token_value(attempt.get('provider_prompt_tokens'))}/"
-                f"{token_value(attempt.get('provider_candidate_tokens'))}/"
-                f"{token_value(attempt.get('provider_total_tokens'))}), "
-                f"usage_source={_safe_diagnostic_label(attempt.get('usage_source'))}, "
                 f"exception={_safe_diagnostic_label(attempt.get('error_category'))}, "
                 f"http_status={status_code}, provider_code={code}, "
                 f"retry_classification={_safe_diagnostic_label(attempt.get('retry_classification'))}"
@@ -200,6 +180,7 @@ def _print_execution_diagnostics(snapshot: dict) -> None:
         )
         return
     print("\n--- Execution Diagnostics (before workspace cleanup) ---")
+    print(f"Execution mode: {_safe_diagnostic_label(snapshot.get('execution_mode'))}")
     print(f"Pre-cleanup status: {_safe_diagnostic_label(snapshot.get('status'))}")
     reasons = [
         _safe_diagnostic_label(reason)
@@ -207,21 +188,6 @@ def _print_execution_diagnostics(snapshot: dict) -> None:
         if _SAFE_DIAGNOSTIC_LABEL.fullmatch(str(reason or ""))
     ]
     print(f"Status reason(s): {', '.join(reasons) if reasons else 'none recorded'}")
-
-    usage = snapshot.get("token_usage") or {}
-
-    def token_count(name: str) -> str:
-        value = usage.get(name)
-        return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else "N/A"
-
-    print(
-        "Tokens (existing tracker totals): "
-        f"input={token_count('prompt_tokens')}, "
-        f"output={token_count('candidate_tokens')}, "
-        f"total={token_count('total_tokens')}, "
-        f"accounted={token_count('accounted_total_tokens')}, "
-        f"source={_safe_diagnostic_label(usage.get('usage_source'))}"
-    )
 
     records = snapshot.get("provider_call_records") or []
     counts = {"SUCCEEDED": 0, "FAILED": 0, "TIMED_OUT": 0, "CANCELLED": 0, "IN_PROGRESS": 0}
@@ -280,7 +246,11 @@ def _format_rate(val: Any) -> str:
         return "N/A"
 
 
-async def run_interactive_session(full_report: bool = False, persistent: bool = False):
+async def run_interactive_session(
+    full_report: bool = False,
+    persistent: bool = False,
+    execution_mode: Optional[str] = None,
+):
     """Run interactive terminal session for MEDHA."""
     print(BANNER)
     try:
@@ -291,7 +261,10 @@ async def run_interactive_session(full_report: bool = False, persistent: bool = 
         sys.exit(1)
 
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
+    orchestrator = MedhaOrchestrator(
+        storage_mode=storage_mode,
+        execution_mode=execution_mode,
+    )
 
     while True:
         try:
@@ -306,13 +279,11 @@ async def run_interactive_session(full_report: bool = False, persistent: bool = 
                 break
 
             print("\n----------------------------------------------------------------------")
-            print("[1/7] Analyzing task & constructing dynamic specialist plan...")
-            print("[2/7] Spawning dynamic specialist agents & executing parallel subtasks...")
-            print("[3/7] Routing inter-agent messages & sharing evidence on message bus...")
-            print("[4/7] Extracting discrete verifiable claims into Evidence Ledger...")
-            print("[5/7] Conducting independent adversarial audit on each claim...")
-            print("[6/7] Routing rejected claims for targeted precision repair...")
-            print("[7/7] Synthesizing evidence-grounded final answer...")
+            print("[1/5] Analyzing task & constructing dynamic specialist plan...")
+            print("[2/5] Spawning dynamic specialist agents & executing parallel subtasks...")
+            print("[3/5] Routing inter-agent messages & sharing findings on message bus...")
+            print("[4/5] Extracting specialist claims into the unreviewed claim ledger...")
+            print("[5/5] Synthesizing specialist outputs; adversarial review and repair are disabled...")
             print("----------------------------------------------------------------------\n")
 
             start_time = time.perf_counter()
@@ -338,13 +309,8 @@ async def run_interactive_session(full_report: bool = False, persistent: bool = 
             for agent in result.generated_agents:
                 print(f"  - {agent['role']} ({agent['status']})")
 
-            print(f"\nClaims Audited:        {rep.get('total_claims', 0)}")
-            print(f"Claims Supported:      {len(rep.get('accepted_claims', []))}")
-            print(f"Claims Rejected:       {len(rep.get('rejected_claims', []))}")
-            print(f"Claims Unverifiable:   {len(rep.get('unverifiable_claims', []))}")
-            print(f"Claim Support Rate:    {_format_rate(rep.get('support_rate', 0.0))}")
-            print(f"Repair Cycles:         {len(result.repair_history)}")
-            print(f"Repair Success Rate:   {_format_rate(rep.get('repair_success_rate', 0.0))}")
+            print(f"\nClaims Recorded:       {rep.get('total_claims', 0)}")
+            print("Claim Review:          Skipped; claims remain unreviewed")
 
             if result.execution_status_reasons:
                 reasons = ", ".join(_safe_diagnostic_label(reason) for reason in result.execution_status_reasons)
@@ -370,12 +336,17 @@ async def run_single_task(
     documents: Optional[List[str]] = None,
     source_urls: Optional[List[str]] = None,
     persistent: bool = False,
+    execution_mode: Optional[str] = None,
 ):
     """Run a single task passed via command line."""
     validate_settings()
     storage_mode = "persistent" if persistent else settings.MEDHA_STORAGE_MODE
-    orchestrator = MedhaOrchestrator(storage_mode=storage_mode)
+    orchestrator = MedhaOrchestrator(
+        storage_mode=storage_mode,
+        execution_mode=execution_mode,
+    )
     print("Executing MEDHA task...\n")
+    print(f"Execution mode: {orchestrator.execution_mode_profile.mode.value}")
     result = await orchestrator.run_task(
         task_text,
         documents=documents,
@@ -386,7 +357,8 @@ async def run_single_task(
     print(_answer_for_console(result.final_answer, full_report))
     print("\n--- Summary ---")
     print(f"Execution ID: {result.execution_id} | Duration: {result.duration_seconds}s | Status: {result.status}")
-    print(f"Support Rate: {_format_rate(result.verification_report.get('support_rate', 0.0))}")
+    print(f"Execution mode: {result.execution_mode}")
+    print("Claim review: skipped; claims remain unreviewed.")
     if result.execution_status_reasons:
         reasons = ", ".join(_safe_diagnostic_label(reason) for reason in result.execution_status_reasons)
         print(f"Execution status reason(s): {reasons}")
@@ -479,6 +451,11 @@ def main():
         action="store_true",
         help="Explicitly retain execution records (required for benchmark exports)",
     )
+    parser.add_argument(
+        "--mode",
+        choices=[mode.value for mode in ExecutionMode],
+        help="Execution policy: lite, balanced, or full (default: MEDHA_EXECUTION_MODE/full)",
+    )
     parser.add_argument("--document", action="append", dest="documents", help="Local PDF/DOCX/text source; may be repeated")
     parser.add_argument("--source-url", action="append", dest="source_urls", help="Approved HTTPS source URL; may be repeated")
 
@@ -510,6 +487,8 @@ def main():
         parser.error("--document and --source-url require --task")
     if args.mcp and args.persistent:
         parser.error("For MCP Persistent Mode, set MEDHA_STORAGE_MODE=persistent before starting the server.")
+    if args.mode and (args.mcp or args.benchmark or args.baseline):
+        parser.error("--mode applies only to orchestrated task or interactive runs.")
 
     startup_mode = "persistent" if args.persistent else settings.MEDHA_STORAGE_MODE
     cleanup_report = cleanup_stale_workspaces(startup_mode)
@@ -539,9 +518,14 @@ def main():
             documents=args.documents,
             source_urls=args.source_urls,
             persistent=args.persistent,
+            execution_mode=args.mode,
         ))
     else:
-        asyncio.run(run_interactive_session(full_report=args.full, persistent=args.persistent))
+        asyncio.run(run_interactive_session(
+            full_report=args.full,
+            persistent=args.persistent,
+            execution_mode=args.mode,
+        ))
 
 
 if __name__ == "__main__":

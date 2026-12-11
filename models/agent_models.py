@@ -34,5 +34,4 @@ class AgentResponse(BaseSchema):
     unresolved_questions: List[str] = Field(default_factory=list, description="Known unknowns or edge cases left open")
     status: AgentStatus = AgentStatus.COMPLETED
     duration_seconds: float = 0.0
-    token_usage: Dict[str, Any] = Field(default_factory=dict)
 

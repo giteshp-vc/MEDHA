@@ -1,6 +1,5 @@
 import csv
 import json
-import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,12 +50,10 @@ class BenchmarkEvaluator:
         dataset_path: Optional[Path] = None,
         baseline_runner: Optional[SingleAgentBaseline] = None,
         medha_runner: Optional[MedhaBenchmarkRunner] = None,
-        pricing: Optional[Dict[str, Dict[str, float]]] = None,
     ):
         self.dataset_path = dataset_path or (BENCHMARK_DIR / "benchmark_dataset.json")
         self.baseline_runner = baseline_runner or SingleAgentBaseline()
         self.medha_runner = medha_runner or MedhaBenchmarkRunner()
-        self.pricing = pricing or {}
 
     async def run_experiment(
         self,
@@ -92,67 +89,6 @@ class BenchmarkEvaluator:
         if differences:
             raise BenchmarkConfigurationMismatchError(differences)
         return {"BASELINE": baseline.model_dump(), "MEDHA": medha.model_dump(), "differences": differences}
-
-    def _cost_for(self, configuration: Dict[str, Any], token_usage: Dict[str, Any]) -> Dict[str, Any]:
-        provider = configuration.get("provider", "unknown")
-        model = configuration.get("model", "unknown")
-        price = self.pricing.get(f"{provider}:{model}") or self.pricing.get(provider)
-        usage_source = str(token_usage.get("usage_source", "unknown")).lower()
-        if price is None:
-            return {
-                "amount_usd": None,
-                "status": "unknown",
-                "reason": "No provider/model pricing was configured.",
-                "usage_source": usage_source,
-            }
-        rates = (price.get("input_per_million_usd"), price.get("output_per_million_usd"))
-        if any(
-            not isinstance(rate, (int, float))
-            or isinstance(rate, bool)
-            or not math.isfinite(rate)
-            or rate < 0
-            for rate in rates
-        ):
-            return {
-                "amount_usd": None,
-                "status": "unknown",
-                "reason": "Explicit non-negative input and output pricing is incomplete or invalid.",
-                "usage_source": usage_source,
-            }
-        if usage_source in {"estimated", "mixed"}:
-            return {
-                "amount_usd": None,
-                "status": usage_source,
-                "reason": "Token usage does not provide a complete provider-reported input/output split.",
-                "usage_source": usage_source,
-            }
-        if usage_source != "provider":
-            return {
-                "amount_usd": None,
-                "status": "unknown",
-                "reason": "Token usage provenance is unknown.",
-                "usage_source": usage_source,
-            }
-        input_tokens = token_usage.get("prompt_tokens")
-        output_tokens = token_usage.get("candidate_tokens")
-        if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
-                   for value in (input_tokens, output_tokens)):
-            return {
-                "amount_usd": None,
-                "status": "unknown",
-                "reason": "Provider-reported input/output token usage is unavailable.",
-                "usage_source": usage_source,
-            }
-        amount = (
-            input_tokens * rates[0]
-            + output_tokens * rates[1]
-        ) / 1_000_000.0
-        return {
-            "amount_usd": round(amount, 8),
-            "status": "actual",
-            "reason": "Explicit provider/model pricing applied to provider-reported usage.",
-            "usage_source": usage_source,
-        }
 
     @staticmethod
     def _answer_metrics(
@@ -206,7 +142,7 @@ class BenchmarkEvaluator:
         prompt: str,
         answer: str,
         duration: float,
-        token_usage: Dict[str, Any],
+        api_request_count: int,
         reference_criteria: List[str],
         known_pitfalls: List[str],
         verification_stats: Optional[Dict[str, Any]] = None,
@@ -264,7 +200,7 @@ class BenchmarkEvaluator:
             completion_status=completion_status,
             quality_eligible=success,
             duration_seconds=duration,
-            token_usage=token_usage,
+            api_request_count=api_request_count,
             matched_criteria=matched,
             missed_criteria=missed,
             identified_pitfalls=found_pitfalls,
@@ -279,7 +215,6 @@ class BenchmarkEvaluator:
             configuration=configuration,
             answer_metrics=answer_metrics,
             evaluator_reasoning=evaluator_reasoning,
-            cost=self._cost_for(configuration, token_usage),
             scoring_evidence={
                 "matched_criteria": matched,
                 "missed_criteria": missed,
@@ -332,7 +267,7 @@ class BenchmarkEvaluator:
                         if mode == "BASELINE":
                             answer = raw.answer
                             duration = raw.duration_seconds
-                            token_usage = raw.token_usage
+                            api_request_count = len(raw.provider_call_records)
                             error = raw.error
                             verification_stats = {}
                             completion_status = (
@@ -344,7 +279,7 @@ class BenchmarkEvaluator:
                         else:
                             answer = raw.final_answer
                             duration = raw.duration_seconds
-                            token_usage = raw.token_usage
+                            api_request_count = len(raw.provider_call_records)
                             error = raw.error
                             reported_status = str(getattr(raw.status, "value", raw.status)).upper()
                             completion_status = (
@@ -371,7 +306,7 @@ class BenchmarkEvaluator:
                                 "repair_success_rate": v_rep.get("repair_success_rate", 0.0),
                             }
                     except Exception as exc:
-                        answer, duration, token_usage, error, verification_stats = "", 0.0, {}, f"{type(exc).__name__}: {exc}", {}
+                        answer, duration, api_request_count, error, verification_stats = "", 0.0, 0, f"{type(exc).__name__}: {exc}", {}
                         completion_status = "EXCEPTION"
                     evaluated = self.evaluate_answer(
                         task_id=task_id,
@@ -380,7 +315,7 @@ class BenchmarkEvaluator:
                         prompt=prompt,
                         answer=answer,
                         duration=duration,
-                        token_usage=token_usage,
+                        api_request_count=api_request_count,
                         reference_criteria=ref_crit,
                         known_pitfalls=pitfalls,
                         verification_stats=verification_stats,
@@ -456,7 +391,7 @@ class BenchmarkEvaluator:
             "quality_eligible",
             "success",
             "duration_seconds",
-            "total_tokens",
+            "api_request_count",
             "criteria_coverage_score",
             "matched_criteria_count",
             "missed_criteria_count",
@@ -468,9 +403,6 @@ class BenchmarkEvaluator:
             "evidence_quality",
             "uncertainty_handling",
             "task_completion",
-            "cost_amount_usd",
-            "cost_status",
-            "cost_usage_source",
             "answer",
             "error",
         ]
@@ -492,7 +424,7 @@ class BenchmarkEvaluator:
                     r.quality_eligible,
                     r.success,
                     r.duration_seconds,
-                    r.token_usage.get("accounted_total_tokens", r.token_usage.get("total_tokens", 0)),
+                    r.api_request_count,
                     r.criteria_coverage_score,
                     len(r.matched_criteria),
                     len(r.missed_criteria),
@@ -504,9 +436,6 @@ class BenchmarkEvaluator:
                     r.answer_metrics.get("evidence_quality"),
                     r.answer_metrics.get("uncertainty_handling"),
                     r.answer_metrics.get("task_completion"),
-                    r.cost.get("amount_usd"),
-                    r.cost.get("status", "unknown"),
-                    r.cost.get("usage_source", "unknown"),
                     r.answer,
                     r.error,
                 ]
@@ -520,11 +449,6 @@ class BenchmarkEvaluator:
         """Generate human-readable side-by-side comparative markdown summary."""
         bm = data["baseline_metrics"]
         mm = data["medha_metrics"]
-        def format_cost(metrics: Dict[str, Any]) -> str:
-            amount = metrics.get("estimated_cost_usd")
-            status = metrics.get("cost_status", "unknown")
-            return f"{status}: ${amount:.4f}" if amount is not None else f"{status}: N/A"
-
         md = [
             "# MEDHA vs Single-Agent Baseline Quantitative Benchmark\n\n",
             "## Summary Metrics Comparison\n\n",
@@ -537,8 +461,7 @@ class BenchmarkEvaluator:
             f"| **Reviewer Rejection Rate** | 0.0% (no review) | {_format_pct(mm['reviewer_rejection_rate'])} | Active Scrutiny |\n",
             f"| **Repair Success Rate** | N/A | {_format_pct(mm['repair_success_rate'])} | Precision Fixes |\n",
             f"| **Average Latency** | {bm['avg_latency_seconds']:.2f}s | {mm['avg_latency_seconds']:.2f}s | {round(mm['avg_latency_seconds'] - bm['avg_latency_seconds'], 2):+0.2f}s |\n",
-            f"| **Avg Tokens per Task** | {bm['avg_tokens_per_task']:.0f} | {mm['avg_tokens_per_task']:.0f} | {round(mm['avg_tokens_per_task'] - bm['avg_tokens_per_task'], 0):+0.0f} |\n",
-            f"| **Cost (USD)** | {format_cost(bm)} | {format_cost(mm)} | Not a significance test |\n",
+            f"| **API Requests** | {bm['total_api_requests']} | {mm['total_api_requests']} | Request count only |\n",
             f"| **Latency Variance** | {bm.get('latency_variance_seconds', 'N/A')} | {mm.get('latency_variance_seconds', 'N/A')} | Descriptive only |\n",
             f"| **Failed Trials** | {bm.get('failure_count', 0)} | {mm.get('failure_count', 0)} | Preserved in trial records |\n",
         ]

@@ -9,7 +9,6 @@ from models.deliberation_models import DeliberationReport
 from models.schemas import AgentStatus, ClaimKind
 from models.verification_models import Claim, RepairAttempt, VerificationReport
 from utils.logger import get_logger
-from utils.token_tracker import TokenTracker
 from verification.claim_extractor import classify_claim_kind
 
 logger = get_logger("synthesizer_agent")
@@ -42,6 +41,7 @@ class SynthesizerAgent(BaseAgent):
         unresolved_questions: List[str],
         partial_execution_notice: Optional[str] = None,
         deliberation_report: Optional[DeliberationReport] = None,
+        review_performed: bool = True,
     ) -> str:
         """Produce the final transparent synthesized answer."""
         self.update_status(AgentStatus.EXECUTING)
@@ -122,47 +122,87 @@ class SynthesizerAgent(BaseAgent):
 
         partial_notice_str = f"\n\n### NOTICE:\n{partial_execution_notice}\n" if partial_execution_notice else ""
         deliberation_text = self._format_deliberation_report(deliberation_report, verification_report)
+        if review_performed:
+            review_status_text = (
+                f"Official support rate: {support_rate_text}. "
+                f"Accepted: {len(verification_report.accepted_claims)}, "
+                f"rejected: {len(verification_report.rejected_claims)}, "
+                f"unverifiable: {len(verification_report.unverifiable_claims)}, "
+                f"unreviewed: {len(verification_report.unreviewed_claims)}. "
+                f"{verification_report.summary_message or 'No audit status available.'}"
+            )
+            claim_guidance = (
+                "Base factual conclusions strictly on ACCEPTED claims. Reference claim IDs where helpful. "
+                "Do NOT include rejected claims as facts; disclose what was rejected or unverified and why."
+            )
+            audit_guidance = (
+                f"Under Evidence & Verification Audit, report the official Claim Support Rate "
+                f"({support_rate_text}) and exact claim counts. Explain any verification unavailability."
+            )
+            audit_heading = "Evidence & Verification Audit"
+            final_request = "synthesize the final, comprehensive, and evidence-traceable response"
+        else:
+            review_status_text = (
+                "Adversarial claim review and repair were disabled. "
+                "All extracted claims remain unreviewed; no support rate was calculated."
+            )
+            claim_guidance = (
+                "Use specialist outputs as unreviewed contributions, not verified facts. "
+                "Clearly label assumptions, recommendations, and unresolved points."
+            )
+            audit_guidance = (
+                "State that adversarial review was not performed. Do not claim independent verification, "
+                "cite a support rate, or call specialist-generated specifications provided facts."
+            )
+            audit_heading = "Unreviewed Claims & Limitations"
+            final_request = "synthesize a practical response while clearly labeling it unreviewed"
 
         system_instruction = (
             "You are the Lead Synthesizer for MEDHA (Multi-Agent Evidence-Driven Architecture).\n"
-            "Your objective is to craft the definitive, verification-aware final answer to the user's task.\n\n"
+            "Your objective is to craft a transparent final answer to the user's task.\n\n"
             "SYNTHESIS GUIDELINES:\n"
-            "1. Coherent Integration: Harmonize all validated contributions into an actionable, comprehensive solution.\n"
-            "2. Evidence Traceability: Base factual conclusions strictly on ACCEPTED claims. Reference claim IDs where helpful.\n"
-            "3. Explicit Exclusions: Do NOT include rejected claims as facts. Disclose what was rejected or unverified and why.\n"
+            "1. Coherent Integration: Harmonize specialist contributions into an actionable, comprehensive solution.\n"
+            f"2. Claim treatment: {claim_guidance}\n"
             "4. Transparent Uncertainty: Do not paper over disagreements or unknowns. Emphasize unresolved questions.\n"
-            "5. Verified Fidelity: Never present fallback text or unverified assertions as verified results. "
-            f"Under Evidence & Verification Audit, you MUST report the official Claim Support Rate ({support_rate_text}) "
-            f"and exact counts (Accepted: {len(verification_report.accepted_claims)}, Rejected: {len(verification_report.rejected_claims)}, "
-            f"Unverifiable: {len(verification_report.unverifiable_claims)}, Unreviewed: {len(verification_report.unreviewed_claims)}). "
-            f"Explain verification unavailability using this audit status: {verification_report.summary_message or 'No audit status available.'}\n"
+            f"5. Review status: {audit_guidance} {review_status_text}\n"
             "6. Strict Evidence Provenance: Distinguish actual external evidence from assumptions and proposed design targets. "
             "Model agreement or reviewer acceptance alone confirms logical soundness, not empirical reality. "
             "Never present assumptions or proposed metrics as verified experimental measurements.\n"
             "7. Deliberation context is not evidence. Use the independent VerificationReport status for each claim; "
             "present unresolved disagreements separately and never promote consensus.\n"
-            "8. Structure: Start with a '## Direct Answer' section that answers the ORIGINAL USER TASK exactly in the "
-            "format and length it requests (e.g. 'one sentence each', a list, a number); keep it short. Then use clean "
-            "Markdown headers (Evidence & Verification Audit, Operating Assumptions, Unresolved Edge Cases) and add "
+            f"8. Structure: Start with a '## Direct Answer' section that answers the ORIGINAL USER TASK exactly in the "
+            f"format and length it requests (e.g. 'one sentence each', a list, a number); keep it short. Then use clean "
+            f"Markdown headers ({audit_heading}, Operating Assumptions, Unresolved Edge Cases) and add "
             "Architecture/Solution Design only if the task asks for a design.\n"
             "9. Accepted claims marked 'basis: GENERAL KNOWLEDGE' were accepted as well-established knowledge without "
             "external evidence. Describe them as 'accepted as general knowledge', never as evidence-backed, "
             "evidence-grounded, or independently verified."
         )
 
+        if review_performed:
+            review_details = (
+                f"VERIFICATION STATUS:\n"
+                f"- Official Support Rate: {support_rate_text}\n"
+                f"- Verification Availability: {verification_report.summary_message or 'No audit status available.'}\n"
+                f"- Accepted Claims ({len(verification_report.accepted_claims)}):\n{accepted_text}\n\n"
+                f"- Rejected Claims ({len(verification_report.rejected_claims)}):\n{rejected_text}\n\n"
+                f"- Needs Revision Claims ({len(verification_report.needs_revision_claims)}):\n{needs_rev_text}\n\n"
+                f"- Unverifiable Claims ({len(verification_report.unverifiable_claims)}):\n{unverifiable_text}\n\n"
+                f"- Unreviewed Claims ({len(verification_report.unreviewed_claims)}):\n{unreviewed_text}\n\n"
+                f"- Deterministic Checks (separate from LLM verdicts):\n{deterministic_checks_text}\n\n"
+                f"- Repaired Claims ({len(verification_report.repair_history)}):\n{repairs_text}\n\n"
+            )
+        else:
+            review_details = (
+                "CLAIM REVIEW STATUS:\n"
+                "- Adversarial review and repair: not performed\n"
+                "- All extracted claims are unreviewed and must not be presented as verified\n"
+                f"- Unreviewed claims ({len(verification_report.unreviewed_claims)}):\n{unreviewed_text}\n\n"
+            )
         prompt_head = (
             f"ORIGINAL USER TASK:\n{task_description}\n"
             f"{partial_notice_str}\n"
-            f"VERIFICATION STATUS:\n"
-            f"- Official Support Rate: {support_rate_text}\n"
-            f"- Verification Availability: {verification_report.summary_message or 'No audit status available.'}\n"
-            f"- Accepted Claims ({len(verification_report.accepted_claims)}):\n{accepted_text}\n\n"
-            f"- Rejected Claims ({len(verification_report.rejected_claims)}):\n{rejected_text}\n\n"
-            f"- Needs Revision Claims ({len(verification_report.needs_revision_claims)}):\n{needs_rev_text}\n\n"
-            f"- Unverifiable Claims ({len(verification_report.unverifiable_claims)}):\n{unverifiable_text}\n\n"
-            f"- Unreviewed Claims ({len(verification_report.unreviewed_claims)}):\n{unreviewed_text}\n\n"
-            f"- Deterministic Checks (separate from LLM verdicts):\n{deterministic_checks_text}\n\n"
-            f"- Repaired Claims ({len(verification_report.repair_history)}):\n{repairs_text}\n\n"
+            f"{review_details}"
         )
 
         def build_prompt(deliverable_cap: Optional[int], deliberation_cap: Optional[int]) -> str:
@@ -174,16 +214,10 @@ class SynthesizerAgent(BaseAgent):
                 + f"DELIBERATION TRANSCRIPT (UNVERIFIED CONTEXT, NOT EVIDENCE):\n{deliberation}\n\n"
                 f"SPECIALIST CONTRIBUTIONS:\n{build_specialist_text(deliverable_cap)}\n\n"
                 f"UNRESOLVED QUESTIONS & RISKS:\n{questions_text}\n\n"
-                f"Please synthesize the final, comprehensive, and evidence-traceable response for the user."
+                f"Please {final_request} for the user."
             )
 
-        # Claims and audit are never trimmed; only bulky specialist prose and the transcript shrink.
-        input_limit = self._synthesis_input_limit()
-        prompt = build_prompt(None, None)
-        for deliverable_cap, deliberation_cap in ((3000, 3000), (1500, 1500), (600, 600), (0, 0)):
-            if TokenTracker.estimate_tokens(prompt + system_instruction) <= input_limit:
-                break
-            prompt = build_prompt(deliverable_cap, deliberation_cap)
+        prompt = build_prompt(3000, 3000)
 
         try:
             with self.client.get_token_tracker().call_context(
@@ -343,17 +377,6 @@ class SynthesizerAgent(BaseAgent):
             "### Unresolved Questions\n"
             + questions
         )
-
-    @staticmethod
-    def _synthesis_input_limit() -> int:
-        """Largest synthesis prompt (local token estimate) that leaves room for a useful answer."""
-        from config import settings
-
-        limit = settings.MAX_INPUT_TOKENS_PER_CALL
-        if settings.PROVIDER_TOKENS_PER_MINUTE > 0:
-            # Keep ~1.5k tokens of the per-request cap free for the answer itself.
-            limit = min(limit, int(settings.PROVIDER_TOKENS_PER_MINUTE * 0.9) - 1536)
-        return max(1, limit)
 
     @staticmethod
     def _fallback_direct_answer(specialist_results: List[Dict[str, Any]]) -> str:

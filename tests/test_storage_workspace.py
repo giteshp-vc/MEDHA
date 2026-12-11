@@ -27,7 +27,7 @@ from models.deliberation_models import (
 from utils.privacy import storage_mode_context
 from config.logging_config import CredentialRedactingFormatter
 from utils.token_tracker import TokenTracker
-from main import run_single_task
+from main import main as main_entry, run_single_task
 
 
 def test_ephemeral_workspaces_are_isolated_and_removed(tmp_path):
@@ -55,13 +55,13 @@ def test_ephemeral_workspaces_are_isolated_and_removed(tmp_path):
     assert not second.path.exists()
 
 
-def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text():
+def test_deliberation_cli_summary_contains_request_status_without_prompt_or_response_text():
     from main import _print_execution_diagnostics
 
     report = DeliberationReport(
         execution_id="exec-private-summary",
         triggered=True,
-        termination_reason=DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED,
+        termination_reason=DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
         claims_considered=4,
         trigger_count=3,
         suppressed_trigger_count=1,
@@ -70,18 +70,14 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
         completed_exchange_count=1,
         completed_round_count=1,
         total_messages=3,
-        total_tokens=4095,
-        token_usage_source="mixed",
         rounds=[
             DeliberationRound(
                 execution_id="exec-private-summary",
                 round_number=1,
                 exchange_ids=["exchange_1", "exchange_2"],
                 message_count=3,
-                token_count=4095,
-                cumulative_token_count=4095,
                 completed=False,
-                termination_reason=DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED,
+                termination_reason=DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
             )
         ],
         exchanges=[
@@ -107,14 +103,6 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
                 response_type=DeliberationResponseType.DISAGREEMENT,
                 response_content="PRIVATE_RESPONSE_BODY_MARKER",
                 diagnostic="PRIVATE_PROMPT_DIAGNOSTIC_MARKER",
-                tracker_accounted_token_delta=4095,
-                tracker_estimated_token_delta=3000,
-                estimated_input_tokens=900,
-                reserved_output_tokens=2048,
-                reserved_total_tokens=2948,
-                provider_prompt_tokens=100,
-                provider_candidate_tokens=50,
-                provider_total_tokens=150,
                 provider_attempts=[
                     DeliberationProviderAttempt(
                         call_id="call_1",
@@ -122,9 +110,6 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
                         retry_number=0,
                         max_retry_attempts=2,
                         status=ProviderCallStatus.FAILED,
-                        reserved_input_tokens=900,
-                        reserved_output_tokens=2048,
-                        reserved_total_tokens=2948,
                         error_category="LLMRateLimitError",
                         http_status_code=429,
                         provider_error_code="rate_limit_exceeded",
@@ -139,8 +124,7 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
     with redirect_stdout(output):
         _print_execution_diagnostics({
             "status": "PARTIAL_FAILURE",
-            "status_reasons": ["deliberation_incomplete_token_budget_exhausted"],
-            "token_usage": {"prompt_tokens": 100, "candidate_tokens": 50, "total_tokens": 150},
+            "status_reasons": ["deliberation_incomplete_call_budget_exhausted"],
             "provider_call_records": [],
             "provider_call_records_dropped": 0,
             "deliberation": summary,
@@ -148,9 +132,9 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
 
     rendered = output.getvalue()
     assert "claims_considered=4" in rendered
-    assert "incremental_tokens=4095" in rendered
-    assert "cumulative_tokens=4095" in rendered
-    assert "reserved=(900/2,048/2,948)" in rendered
+    assert "messages=3" in rendered
+    assert "status=FAILED" in rendered
+    assert "tokens" not in rendered.lower()
     assert "claim_ref=claim:exec-private:T1:0" in rendered
     assert "related_claim_refs=claim:exec-private:T1:1" in rendered
     assert "source_refs=ev_source_1,local://guide.pdf,https://docs.example.org/guide" in rendered
@@ -158,8 +142,6 @@ def test_deliberation_cli_summary_contains_usage_but_not_prompt_or_response_text
     assert "src_api_key_marker" not in rendered
     assert "authorization-header-marker" not in rendered
     assert "PRIVATE_SOURCE_TEXT_MARKER" not in rendered
-    assert "provider_usage=(100/50/150)" in rendered
-    assert "provider_usage=(N/A/N/A/N/A)" in rendered
     assert "http_status=429" in rendered
     assert "provider_code=rate_limit_exceeded" in rendered
     assert "PRIVATE_RESPONSE_BODY_MARKER" not in rendered
@@ -392,13 +374,6 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
             final_answer="CLI answer",
             status=outcome,
             execution_status_reasons=["specialist_subtask_failed"] if outcome == "PARTIAL_FAILURE" else [],
-            token_usage={
-                "prompt_tokens": 9,
-                "candidate_tokens": 4,
-                "total_tokens": 13,
-                "accounted_total_tokens": 13,
-                "usage_source": "provider",
-            },
             provider_call_records=[
                 ProviderCallRecord(
                     attempt_number=1,
@@ -439,11 +414,9 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
     assert len(diagnostic_snapshots) == 1
     assert diagnostic_snapshots[0]["status"] == ("FAILED" if fail_synthesis else outcome)
     if fail_synthesis:
-        assert "Tokens (existing tracker totals): input=0, output=0, total=0" in output
         assert "succeeded=0, failed=0" in output
         assert "execution_setup_failed:RuntimeError" in output
     else:
-        assert "Tokens (existing tracker totals): input=9, output=4, total=13" in output
         assert "succeeded=1, failed=1" in output
         assert "retried_attempts=1" in output
         assert "stage=verification" in output
@@ -451,6 +424,45 @@ async def test_ephemeral_cli_success_and_failure_do_not_write_reports(
         assert "provider_code=N/A" in output
         assert "synthetic-private-code-marker" not in output
         assert "retry_classification=RETRYABLE" in output
+    assert "Tokens" not in output
+
+
+@pytest.mark.asyncio
+async def test_cli_passes_selected_execution_mode_to_orchestrator(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(settings, "MEDHA_STORAGE_MODE", "ephemeral")
+    monkeypatch.setattr("main.validate_settings", lambda: None)
+    orchestrator = _mock_orchestrator(monkeypatch, tmp_path)
+    orchestrator.run_task = AsyncMock(return_value=MedhaResult(
+        execution_id="exec_lite_cli",
+        task="safe task",
+        final_answer="safe answer",
+        execution_mode="lite",
+        cleanup_verified=True,
+    ))
+    constructor_args = {}
+
+    def create_orchestrator(**kwargs):
+        constructor_args.update(kwargs)
+        return orchestrator
+
+    monkeypatch.setattr("main.MedhaOrchestrator", create_orchestrator)
+
+    await run_single_task("safe task", execution_mode="lite")
+
+    assert constructor_args["execution_mode"] == "lite"
+    assert orchestrator.run_task.await_args.kwargs["storage_mode"] == "ephemeral"
+    assert "Execution mode: lite" in capsys.readouterr().out
+
+
+def test_cli_rejects_execution_mode_for_benchmark(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["main.py", "--benchmark", "--mode", "lite"])
+
+    with pytest.raises(SystemExit) as error:
+        main_entry()
+
+    assert error.value.code == 2
 
 
 def test_persistent_retention_sweep_removes_expired_workspace(tmp_path):
@@ -473,7 +485,7 @@ def test_persistent_retention_sweep_removes_expired_workspace(tmp_path):
     assert not workspace.path.exists()
 
 
-def _mock_orchestrator(monkeypatch, root, persistent=False):
+def _mock_orchestrator(monkeypatch, root, persistent=False, execution_mode="full"):
     monkeypatch.setattr(settings, "MEDHA_EPHEMERAL_ROOT", root / "ephemeral")
     monkeypatch.setattr(settings, "MEDHA_PERSISTENT_ROOT", root / "persistent")
     tracker = TokenTracker(name="workspace_orchestrator_test", essential_token_reserves={})
@@ -481,6 +493,7 @@ def _mock_orchestrator(monkeypatch, root, persistent=False):
     return MedhaOrchestrator(
         llm_client=client,
         storage_mode="persistent" if persistent else "ephemeral",
+        execution_mode=execution_mode,
     )
 
 
@@ -516,7 +529,6 @@ async def test_successful_retry_records_do_not_downgrade_execution_status(monkey
 
     assert result.status == "SUCCESS"
     assert result.execution_status_reasons == []
-    assert result.token_usage["total_tokens"] == 13
     assert [record.status for record in result.provider_call_records] == [
         ProviderCallStatus.FAILED,
         ProviderCallStatus.SUCCEEDED,
@@ -547,9 +559,29 @@ async def test_orchestrator_cleans_ephemeral_workspace_after_exception(monkeypat
 
     assert result.status == "FAILED"
     assert result.cleanup_verified is True
-    assert result.token_usage["total_tokens"] == 0
     assert result.provider_call_records == []
     assert "private failure detail" not in result.final_answer
+    assert list((tmp_path / "ephemeral").glob("*")) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_lite_run_reports_selected_mode_before_cleanup(monkeypatch, tmp_path):
+    orchestrator = _mock_orchestrator(monkeypatch, tmp_path, execution_mode="lite")
+    orchestrator._run_task = AsyncMock(side_effect=RuntimeError("synthetic setup failure"))
+    snapshots = []
+
+    def capture_diagnostics(snapshot):
+        assert list((tmp_path / "ephemeral").glob("*"))
+        snapshots.append(snapshot)
+
+    result = await orchestrator.run_task(
+        "mode metadata test",
+        diagnostics_callback=capture_diagnostics,
+    )
+
+    assert result.execution_mode == "lite"
+    assert snapshots[0]["execution_mode"] == "lite"
+    assert result.cleanup_verified is True
     assert list((tmp_path / "ephemeral").glob("*")) == []
 
 

@@ -43,7 +43,7 @@ The main benefit is workflow structure and visibility: a user can inspect which 
 | `storage/workspace.py` | Unique per-execution workspace, retention, startup cleanup, and watchdog. |
 | `verification/` | Claim extraction, ledger, heuristic checks, reviewer coordination, and repair. |
 | `models/` | Pydantic contracts for plans, claims, evidence, messages, and results. |
-| `utils/` | Retries, token/request accounting, and structured execution logs. |
+| `utils/` | Retries, provider request tracking, and structured execution logs. |
 | `benchmark/` | Baseline, four-arm treatments, evaluator, metrics, and legacy dataset. |
 | `mcp_server/` | MCP tools and in-memory/persistent job registry. |
 

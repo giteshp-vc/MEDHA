@@ -4,7 +4,7 @@ from typing import Dict, List, Optional
 from pydantic import Field
 
 from models.schemas import BaseSchema
-from models.provider_call import ProviderCallStatus, ProviderUsageSource
+from models.provider_call import ProviderCallStatus
 from utils.helpers import generate_id, utcnow_iso
 
 
@@ -36,8 +36,6 @@ class DeliberationTerminationReason(str, Enum):
     MAX_ROUNDS_REACHED = "MAX_ROUNDS_REACHED"
     MAX_EXCHANGES_REACHED = "MAX_EXCHANGES_REACHED"
     MESSAGE_BUDGET_EXHAUSTED = "MESSAGE_BUDGET_EXHAUSTED"
-    TOKEN_BUDGET_EXHAUSTED = "TOKEN_BUDGET_EXHAUSTED"
-    TASK_BUDGET_EXHAUSTED = "TASK_BUDGET_EXHAUSTED"
     CALL_BUDGET_EXHAUSTED = "CALL_BUDGET_EXHAUSTED"
     TIMEOUT = "TIMEOUT"
     PROVIDER_FAILURE = "PROVIDER_FAILURE"
@@ -101,20 +99,13 @@ class DeliberationResponsePayload(BaseSchema):
 
 
 class DeliberationProviderAttempt(BaseSchema):
-    """One provider wire attempt's reservation and actual usage, without request content."""
+    """One provider wire attempt's status and failure metadata, without request content."""
 
     call_id: str
     attempt_number: int
     retry_number: int = 0
     max_retry_attempts: Optional[int] = None
     status: ProviderCallStatus
-    reserved_input_tokens: Optional[int] = None
-    reserved_output_tokens: Optional[int] = None
-    reserved_total_tokens: Optional[int] = None
-    provider_prompt_tokens: Optional[int] = None
-    provider_candidate_tokens: Optional[int] = None
-    provider_total_tokens: Optional[int] = None
-    usage_source: ProviderUsageSource = ProviderUsageSource.UNAVAILABLE
     error_category: Optional[str] = None
     http_status_code: Optional[int] = None
     provider_error_code: Optional[str] = None
@@ -134,15 +125,6 @@ class DeliberationExchange(BaseSchema):
     round_number: int = 1
     initiator_agent_id: str
     target_agent_id: str
-    estimated_input_tokens: Optional[int] = None
-    reserved_output_tokens: Optional[int] = None
-    reserved_total_tokens: Optional[int] = None
-    tracker_accounted_token_delta: Optional[int] = None
-    tracker_estimated_token_delta: Optional[int] = None
-    provider_prompt_tokens: Optional[int] = None
-    provider_candidate_tokens: Optional[int] = None
-    provider_total_tokens: Optional[int] = None
-    provider_usage_source: Optional[ProviderUsageSource] = None
     provider_attempts: List[DeliberationProviderAttempt] = Field(default_factory=list)
     request_message_id: Optional[str] = None
     response_message_id: Optional[str] = None
@@ -168,8 +150,6 @@ class DeliberationRound(BaseSchema):
     round_number: int
     exchange_ids: List[str] = Field(default_factory=list)
     message_count: int = 0
-    token_count: Optional[int] = None  # Incremental accounted tokens for this round.
-    cumulative_token_count: Optional[int] = None
     completed: bool = False
     termination_reason: Optional[DeliberationTerminationReason] = None
 
@@ -209,8 +189,6 @@ class DeliberationReport(BaseSchema):
     challenge_count: int = 0
     completed_round_count: int = 0
     total_messages: int = 0
-    total_tokens: Optional[int] = None  # Cumulative usage reconciled from TokenTracker.
-    token_usage_source: str = "unknown"
 
 
 __all__ = [

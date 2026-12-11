@@ -27,13 +27,12 @@ Traditional LLM workflows and naive multi-agent systems suffer from common failu
 - **Dependency-Aware Parallel Execution**: Automatically derives DAG dependencies, executing independent specialist subtasks concurrently while routing upstream findings to downstream specialists.
 - **Structured Inter-Agent Message Bus**: Agents exchange formal findings, questions, evidence, and challenges across dedicated asynchronous inboxes.
 - **Traceable Claim Ledger**: Tracks atomic claims, provenance, references, review status, and history. References are not treated as verified sources until retrieved or supplied with traceable content.
-- **Adversarial LLM Review**: A reviewer role challenges unsupported leaps, absolutes, and hidden assumptions. It is an LLM judgment, not an independent institution or proof engine.
-- **Targeted Precision Repair**: Routes specific reviewer critiques back to the responsible specialist to narrow claims, declare explicit assumptions, or supply valid derivations.
+- **Unreviewed Claims by Default**: Normal CLI and Task Lab runs retain specialist claims and provenance but skip adversarial review and repair; outputs are not evidence-verified.
 - **Hybrid Retrieval**: When local documents or allowlisted HTTPS sources are supplied, MEDHA combines SQLite FTS5/BM25 keyword search with local FastEmbed vectors and reciprocal-rank fusion.
 - **Privacy-Conscious Storage**: Ephemeral Mode is the default; per-execution retrieval data uses an isolated in-memory SQLite index and is cleaned after answer delivery.
 - **Transparent Truthful Execution**: Reports truthful statuses (`SUCCESS`, `PARTIAL_FAILURE`, `FAILED`), explicitly discloses when zero claims were available for verification, and never presents unverified fallback text as truth.
 - **Full Model Context Protocol (MCP) Server**: Exposes MEDHA tools over the official MCP Python SDK for seamless integration into external agent environments.
-- **Quantitative Benchmarking Suite**: Evaluates MEDHA against a single-agent baseline on reference criteria coverage, claim support rates, repair efficiency, and token economics.
+- **Quantitative Benchmarking Suite**: Evaluates MEDHA against a single-agent baseline on reference criteria coverage, claim support rates, latency, and provider request counts.
 
 ---
 
@@ -100,7 +99,7 @@ MEDHA/
 │   ├── llm_client.py           # Provider factory & global singleton manager
 │   ├── providers/
 │   │   ├── base.py             # BaseLLMClient abstract base class
-│   │   ├── groq_client.py      # Groq implementation (AsyncGroq, JSON mode, retry, tokens)
+│   │   ├── groq_client.py      # Groq implementation (AsyncGroq, JSON mode, retry)
 │   │   └── gemini_client.py    # Google Gemini implementation (google.genai, retries)
 │   ├── orchestrator.py         # Master workflow controller & execution manager
 │   ├── planner.py              # Dynamic task planner & role decomposer
@@ -152,7 +151,7 @@ MEDHA/
 │   ├── baseline.py             # Single-agent direct baseline runner
 │   ├── medha_runner.py         # MEDHA workflow benchmark runner
 │   ├── evaluator.py            # Comparative evaluation engine
-│   ├── metrics.py              # Statistical scoring and pricing metrics
+│   ├── metrics.py              # Statistical scoring and request-count metrics
 │   ├── benchmark_dataset.json  # Curated multi-domain evaluation cases
 │   ├── benchmark_report.json   # Exported quantitative JSON report
 │   └── benchmark_results.csv   # Exported task-by-task CSV report
@@ -165,11 +164,11 @@ MEDHA/
 │   ├── helpers.py              # ID generators, JSON sanitizers, timestamps
 │   ├── logger.py               # Structured ExecutionRecord and file logger
 │   ├── retry.py                # Exponential backoff, jitter, Retry-After & quota classification
-│   └── token_tracker.py        # Thread-safe token consumption accumulator
+│   └── token_tracker.py        # Thread-safe provider request/status tracker
 │
 ├── tests/
 │   ├── test_settings.py        # Multi-provider configuration & validation tests
-│   ├── test_llm_client.py      # Groq, Gemini, retries, quota exhaustion, tokens
+│   ├── test_llm_client.py      # Groq, Gemini, retries, quota exhaustion, request limits
 │   ├── test_agent_factory.py   # Dynamic agent creation and planning tests
 │   ├── test_message_bus.py     # Message bus routing and concurrency tests
 │   ├── test_verification.py    # Claim extraction, ledger, and auditing tests
@@ -243,6 +242,21 @@ python main.py --task "Explain how database indexes help queries."
 ```
 By default this uses Ephemeral Mode. `--full` prints the complete audit; an execution JSON file is written only in Persistent Mode.
 
+### Web Task Lab
+Launch the local comparison UI:
+```powershell
+streamlit run ui_app.py --server.address 127.0.0.1
+```
+The Task Lab defaults to Groq and runs Ephemerally. It compares Lite, Balanced, and Full specialist workflows without claim verification or support-rate reporting. Results show provider request status and elapsed time; MEDHA does not calculate token usage or dollar cost.
+
+Select an orchestration mode for a task with `--mode lite`, `--mode balanced`, or `--mode full`. The default is `MEDHA_EXECUTION_MODE=full`.
+
+- **Lite:** up to two independently executed specialists, claim extraction, and synthesis; deliberation, review, and repair are disabled.
+- **Balanced:** up to three dependency-aware specialists, claim extraction, and synthesis; deliberation, review, and repair are disabled.
+- **Full:** configured specialist count, dependency-aware deliberation, claim extraction, and synthesis; review and repair are disabled.
+
+Modes are coverage/latency tradeoffs, not quality guarantees. Normal runs label extracted claims as unreviewed and do not calculate a support rate. Explicit frozen-plan benchmark treatments retain their configured review behavior. `MAX_PARALLEL_LLM_REQUESTS` limits in-flight provider requests across agents sharing the task tracker; it is separate from specialist scheduling (`MAX_CONCURRENT_AGENTS`). `MAX_LLM_CALLS_PER_TASK` remains the shared total-attempt budget and counts retries/fallback attempts.
+
 Supply local sources explicitly with repeated `--document` arguments:
 ```powershell
 python main.py --task "Summarize the supplied policy." --document .\documents\policy.pdf --document .\documents\appendix.docx
@@ -294,7 +308,7 @@ Benchmark startup requires `VERIFICATION_MODE=strict` and the explicit `--persis
 
 #### Benchmark Status and Protocol
 
-The evaluator prepares one frozen plan per task block and reuses it for arms B, C, and D; arm A calls the baseline directly. Each run gets a fresh plan copy and independent accounting. Planner preparation cost is recorded once as actual experiment expenditure and included as shared preparation cost in each B/C/D end-to-end comparison figure. The deterministic four-sequence schedule rotates through A-B-D-C, B-C-A-D, C-D-B-A, and D-A-C-B. Planned and actual orders are both exported, along with whether a complete, uninterrupted four-sequence cycle occurred.
+The evaluator prepares one frozen plan per task block and reuses it for arms B, C, and D; arm A calls the baseline directly. Each run gets a fresh plan copy and independent provider-call accounting. The deterministic four-sequence schedule rotates through A-B-D-C, B-C-A-D, C-D-B-A, and D-A-C-B. Planned and actual orders are both exported, along with whether a complete, uninterrupted four-sequence cycle occurred.
 
 Results are exploratory and do not claim statistical significance. Configuration mismatches or unknown required settings remain visible in trial records and exclude incompatible trials from comparative aggregates. Automated completeness, pitfall, uncertainty, and evidence-quality metrics are proxies, not factual correctness. No human factual score is fabricated; factual correctness remains null without an actual blinded human or independent expert score.
 
@@ -306,18 +320,17 @@ Only a nonempty successful output is eligible for answer-quality aggregates. Fai
 
 Operational aggregates include all attempts; comparative aggregates apply compatibility and metric eligibility separately. Legacy `aggregate_results` retains operational top-level fields for compatibility and labels them; use nested `operational` and `comparative` objects for unambiguous interpretation. Trial-level timeouts are `TIMED_OUT`; provider-call timeouts are reported separately.
 
-Token counts and total/failed request counters come from the `AccountingSnapshot`; provider-call records provide retry/fallback attribution, per-call settings and status. JSON and CSV use the same snapshot request counters. Retry/fallback counts are marked as lower bounds if call records were dropped. CSV includes compatibility status/limitations, eligibility and missingness fields. Verification reports include the unweighted mean of eligible trial rates and a pooled claim-level rate; unreviewed claims are excluded from the pooled reviewed-claim denominator.
+Provider-call records retain request status, retry/fallback attribution, per-call settings, and stage. They do not collect or report token usage.
 
-Costs require explicit provider/model input and output pricing and provider-reported input/output usage for a dollar amount. Missing rates, missing usage, estimated-only usage, or mixed usage without a separable input/output split leave the amount null. Legacy two-arm aggregates expose known subtotals and unknown-cost counts; an unknown total is never represented as zero. Estimated and mixed provenance remains visible.
+MEDHA does not calculate or report dollar costs. Use the provider's billing console for actual charges.
 
 Tests use mocked providers and deterministic fixtures. Do not treat successful mocked tests as evidence of live provider behavior. The benchmark command is an explicit live experiment and should only be run intentionally with valid provider configuration.
 
 For live validation, first confirm provider quota in its console, then run a small two- or three-specialist task. Compare discovered, deduplicated/registered, capacity-rejected, reviewed, and unreviewed claims. Include deliberately unsupported empirical claims and confirm they are not accepted without external evidence. Run the larger attendance-system task only after the smaller run completes successfully. Do not treat a successful mocked test as evidence of live provider behavior.
 
 Known limitations to retain when interpreting results:
-- Token estimates are byte-based approximations, not exact provider token counts. When usage is unavailable, MEDHA conservatively charges the reservation estimate; this may overstate consumption.
 - Claim-kind classification is heuristic and can miss unusual or misleading phrasing, including performance targets framed as implied measurements. It should be evaluated against a deliberately constructed difficult-claims set.
-- Neither limitation has been validated against live provider behavior, and MEDHA cannot observe usage from other applications sharing the provider account.
+- MEDHA does not report provider billing and cannot observe usage from other applications sharing the provider account.
 
 ### 5. Model Context Protocol (MCP) Server
 Start MEDHA as a standard MCP server over stdio:

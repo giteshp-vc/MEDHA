@@ -32,7 +32,6 @@ class ExecutionRecord:
         self.agent_records: List[Dict[str, Any]] = []
         self.errors: List[Dict[str, Any]] = []
         self.message_records: List[Dict[str, Any]] = []
-        self.token_usage: Dict[str, Any] = {}
         self.metadata: Dict[str, Any] = {}
 
     def log_agent_activity(
@@ -42,7 +41,6 @@ class ExecutionRecord:
         task_id: str,
         status: str,
         duration_seconds: float,
-        token_usage: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
     ) -> None:
         """Record an individual agent execution event."""
@@ -52,7 +50,6 @@ class ExecutionRecord:
             "task_id": task_id,
             "status": status,
             "duration_seconds": round(duration_seconds, 3),
-            "token_usage": token_usage or {},
             "error": error,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
@@ -70,13 +67,10 @@ class ExecutionRecord:
         """Record an inter-agent message in the execution audit trail."""
         self.message_records.append(dict(message))
 
-    def finish(self, status: str = "COMPLETED", token_usage: Optional[Dict[str, Any]] = None) -> None:
+    def finish(self, status: str = "COMPLETED") -> None:
         """Mark execution as finished and compute duration."""
         self.status = status
         self.end_time = datetime.now(timezone.utc).isoformat()
-        if token_usage:
-            self.token_usage = token_usage
-
         start_dt = datetime.fromisoformat(self.start_time)
         end_dt = datetime.fromisoformat(self.end_time)
         self.duration_seconds = round((end_dt - start_dt).total_seconds(), 3)
@@ -93,7 +87,6 @@ class ExecutionRecord:
             "agent_records": self.agent_records,
             "errors": self.errors,
             "message_records": self.message_records,
-            "token_usage": self.token_usage,
             "metadata": self.metadata,
         }
 

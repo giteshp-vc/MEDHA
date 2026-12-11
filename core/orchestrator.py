@@ -20,7 +20,7 @@ from core.execution_engine import ExecutionEngine
 from core.llm_client import BaseLLMClient, create_llm_client
 from core.planner import TaskPlanner
 from core.workflow import WorkflowState, WorkflowTracker
-from models.execution_policy import OrchestrationPolicy
+from models.execution_policy import ExecutionMode, OrchestrationPolicy, get_execution_mode_profile
 from models.deliberation_models import DeliberationReport, DeliberationTerminationReason
 from models.frozen_plan import FrozenTaskPlan
 from models.provider_call import AccountingContext, AccountingSnapshot, ProviderCallRecord
@@ -114,8 +114,8 @@ class MedhaResult(BaseSchema):
     provider_call_records_dropped: int = 0
     status: str = "SUCCESS"  # Truthful status: SUCCESS, PARTIAL_FAILURE, FAILED
     execution_status_reasons: List[str] = Field(default_factory=list)
+    execution_mode: str = "full"
     duration_seconds: float = 0.0
-    token_usage: Dict[str, Any] = Field(default_factory=dict)
     generated_agents: List[Dict[str, Any]] = Field(default_factory=list)
     task_results: List[Dict[str, Any]] = Field(default_factory=list)
     deliberation_report: Optional[DeliberationReport] = None
@@ -144,6 +144,8 @@ class MedhaOrchestrator:
         max_repair_iterations: int = MAX_REPAIR_ITERATIONS,
         timeout_seconds: float = EXECUTION_TIMEOUT_SECONDS,
         storage_mode: Optional[str] = None,
+        execution_mode: Optional[str] = None,
+        planner_client: Optional[BaseLLMClient] = None,
     ):
         if llm_client is not None:
             self.client = llm_client
@@ -151,9 +153,13 @@ class MedhaOrchestrator:
         else:
             self.tracker = TokenTracker(name="medha_orchestrator")
             self.client = create_llm_client(token_tracker=self.tracker)
+        self.planner_client = planner_client or self.client
         self.max_concurrency = max_concurrency
         self.max_repair_iterations = max_repair_iterations
         self.timeout_seconds = timeout_seconds
+        self.execution_mode_profile = get_execution_mode_profile(
+            execution_mode or settings.MEDHA_EXECUTION_MODE
+        )
         self.storage_mode = (storage_mode or current_storage_mode()).strip().lower()
         if self.storage_mode not in ("ephemeral", "persistent"):
             raise ValueError("storage_mode must be 'ephemeral' or 'persistent'.")
@@ -242,15 +248,11 @@ class MedhaOrchestrator:
             "completed_exchange_count": report.completed_exchange_count,
             "completed_round_count": report.completed_round_count,
             "total_messages": report.total_messages,
-            "total_tokens": report.total_tokens,
-            "token_usage_source": report.token_usage_source,
             "rounds": [
                 {
                     "round_number": round_record.round_number,
                     "exchange_count": len(round_record.exchange_ids),
                     "message_count": round_record.message_count,
-                    "incremental_tokens": round_record.token_count,
-                    "cumulative_tokens": round_record.cumulative_token_count,
                     "completed": round_record.completed,
                     "termination_reason": enum_value(round_record.termination_reason),
                 }
@@ -263,28 +265,12 @@ class MedhaOrchestrator:
                     "claim_reference": exchange.claim_reference,
                     "related_claim_references": list(exchange.related_claim_references),
                     "source_references": list(exchange.source_references),
-                    "tracker_accounted_token_delta": exchange.tracker_accounted_token_delta,
-                    "tracker_estimated_token_delta": exchange.tracker_estimated_token_delta,
-                    "estimated_input_tokens": exchange.estimated_input_tokens,
-                    "reserved_output_tokens": exchange.reserved_output_tokens,
-                    "reserved_total_tokens": exchange.reserved_total_tokens,
-                    "provider_prompt_tokens": exchange.provider_prompt_tokens,
-                    "provider_candidate_tokens": exchange.provider_candidate_tokens,
-                    "provider_total_tokens": exchange.provider_total_tokens,
-                    "provider_usage_source": enum_value(exchange.provider_usage_source),
                     "attempts": [
                         {
                             "attempt_number": attempt.attempt_number,
                             "retry_number": attempt.retry_number,
                             "max_retry_attempts": attempt.max_retry_attempts,
                             "status": enum_value(attempt.status),
-                            "reserved_input_tokens": attempt.reserved_input_tokens,
-                            "reserved_output_tokens": attempt.reserved_output_tokens,
-                            "reserved_total_tokens": attempt.reserved_total_tokens,
-                            "provider_prompt_tokens": attempt.provider_prompt_tokens,
-                            "provider_candidate_tokens": attempt.provider_candidate_tokens,
-                            "provider_total_tokens": attempt.provider_total_tokens,
-                            "usage_source": enum_value(attempt.usage_source),
                             "error_category": attempt.error_category,
                             "http_status_code": attempt.http_status_code,
                             "provider_error_code": attempt.provider_error_code,
@@ -312,14 +298,11 @@ class MedhaOrchestrator:
         snapshot = {
             "execution_id": execution_id,
             "diagnostic_phase": diagnostic_phase,
+            "execution_mode": result.execution_mode if result else None,
             "status": "INTERRUPTED" if interrupted else (result.status if result else "FAILED"),
             "status_reasons": (
                 ["execution_cancelled"] if interrupted
                 else list(result.execution_status_reasons) if result else ["execution_setup_failed"]
-            ),
-            "token_usage": (
-                dict(result.token_usage) if result and result.token_usage
-                else tracker.get_summary_sync()
             ),
             "provider_call_records": (
                 list(result.provider_call_records) if result and result.provider_call_records
@@ -348,8 +331,6 @@ class MedhaOrchestrator:
         tracker: TokenTracker,
         execution_id: str,
     ) -> None:
-        if not result.token_usage:
-            result.token_usage = tracker.get_summary_sync()
         if not result.provider_call_records:
             result.provider_call_records = tracker.get_provider_call_records(execution_id)
         if not result.provider_call_records_dropped:
@@ -412,6 +393,18 @@ class MedhaOrchestrator:
         result: Optional[MedhaResult] = None
         workspace: Optional[ExecutionWorkspace] = None
         diagnostics_emitted = False
+        profile = self.execution_mode_profile
+        max_subtasks = profile.max_specialists if profile.max_specialists is not None else self.max_concurrency
+        execution_concurrency = (
+            min(self.max_concurrency, profile.specialist_concurrency_cap)
+            if profile.specialist_concurrency_cap is not None
+            else self.max_concurrency
+        )
+        repair_iterations = (
+            profile.repair_iterations
+            if profile.repair_iterations is not None
+            else self.max_repair_iterations
+        )
         try:
             async with self._execution_workspace(execution_id, storage_mode=mode) as workspace:
                 try:
@@ -422,14 +415,16 @@ class MedhaOrchestrator:
                         allowed_document_root=allowed_document_root,
                     )
                     with self.tracker.call_context(execution_id=execution_id):
-                        async with self.tracker.task_budget():
-                            result = await self._run_task(
-                                user_input,
-                                policy=OrchestrationPolicy(),
-                                execution_id=execution_id,
-                                retriever=retriever,
-                                retrieval_diagnostics=retrieval_diagnostics,
-                            )
+                        result = await self._run_task(
+                            user_input,
+                            policy=profile.policy,
+                            execution_id=execution_id,
+                            retriever=retriever,
+                            retrieval_diagnostics=retrieval_diagnostics,
+                            max_subtasks=max_subtasks,
+                            execution_concurrency=execution_concurrency,
+                            max_repair_iterations=repair_iterations,
+                        )
                 except asyncio.CancelledError:
                     self._emit_diagnostics_callback(
                         diagnostics_callback,
@@ -447,6 +442,7 @@ class MedhaOrchestrator:
                         execution_id, user_input, RuntimeError("No result was produced."), mode
                     )
                 result.storage_mode = mode
+                result.execution_mode = profile.mode.value
                 self._attach_tracker_diagnostics(result, self.tracker, execution_id)
                 self._emit_diagnostics_callback(
                     diagnostics_callback,
@@ -472,6 +468,7 @@ class MedhaOrchestrator:
             result = self._execution_failure_result(
                 execution_id, user_input, RuntimeError("No result was produced."), mode
             )
+        result.execution_mode = profile.mode.value
         self._attach_tracker_diagnostics(result, self.tracker, execution_id)
         if not diagnostics_emitted:
             self._emit_diagnostics_callback(
@@ -546,10 +543,7 @@ class MedhaOrchestrator:
                     component="plan_preparation",
                     message=f"{type(error).__name__} during plan preparation.",
                 )
-            execution_record.finish(
-                status=status,
-                token_usage=(preparation_accounting.token_usage if preparation_accounting else None),
-            )
+            execution_record.finish(status=status)
             execution_record.save()
 
         try:
@@ -558,21 +552,20 @@ class MedhaOrchestrator:
                     execution_id=planning_execution_id,
                     stage="planning",
                 ):
-                    async with self.tracker.task_budget():
-                        try:
-                            planner = TaskPlanner(llm_client=self.client)
-                            with self.tracker.operation("planning"):
-                                plan = await planner.create_plan(
-                                    task_description=user_input,
-                                    max_subtasks=self.max_concurrency,
-                                )
-                            preparation_accounting = accounting_scope.snapshot()
-                        except asyncio.CancelledError:
-                            preparation_accounting = accounting_scope.snapshot()
-                            raise
-                        except Exception:
-                            preparation_accounting = accounting_scope.snapshot()
-                            raise
+                    try:
+                        planner = TaskPlanner(llm_client=self.planner_client)
+                        with self.tracker.operation("planning"):
+                            plan = await planner.create_plan(
+                                task_description=user_input,
+                                max_subtasks=self.max_concurrency,
+                            )
+                        preparation_accounting = accounting_scope.snapshot()
+                    except asyncio.CancelledError:
+                        preparation_accounting = accounting_scope.snapshot()
+                        raise
+                    except Exception:
+                        preparation_accounting = accounting_scope.snapshot()
+                        raise
             frozen_plan = FrozenTaskPlan.from_plan(
                 user_input,
                 plan,
@@ -626,18 +619,16 @@ class MedhaOrchestrator:
                 retriever = None
                 async with self.tracker.accounting_session(trial_context) as accounting_scope:
                     try:
-                        async with self.tracker.task_budget():
-                            result = await self._run_task(
-                                user_input,
-                                frozen_plan=frozen_plan,
-                                policy=policy,
-                                execution_id=execution_id,
-                                retriever=retriever,
-                            )
-                            trial_accounting = accounting_scope.snapshot()
+                        result = await self._run_task(
+                            user_input,
+                            frozen_plan=frozen_plan,
+                            policy=policy,
+                            execution_id=execution_id,
+                            retriever=retriever,
+                        )
+                        trial_accounting = accounting_scope.snapshot()
                         result.accounting = trial_accounting
                         result.provider_call_records = result.accounting.provider_calls
-                        result.token_usage = result.accounting.token_usage
                     except asyncio.CancelledError as error:
                         try:
                             error.accounting_snapshot = accounting_scope.snapshot()
@@ -658,9 +649,17 @@ class MedhaOrchestrator:
         execution_id: Optional[str] = None,
         retriever: Optional[Any] = None,
         retrieval_diagnostics: Optional[List[str]] = None,
+        max_subtasks: Optional[int] = None,
+        execution_concurrency: Optional[int] = None,
+        max_repair_iterations: Optional[int] = None,
     ) -> MedhaResult:
         """Execute the end-to-end evidence-driven multi-agent lifecycle for a given user task."""
         policy = policy or OrchestrationPolicy()
+        max_subtasks = self.max_concurrency if max_subtasks is None else max_subtasks
+        execution_concurrency = self.max_concurrency if execution_concurrency is None else execution_concurrency
+        max_repair_iterations = (
+            self.max_repair_iterations if max_repair_iterations is None else max_repair_iterations
+        )
         execution_id = execution_id or generate_id("exec")
         exec_record = ExecutionRecord(execution_id=execution_id, task_description=user_input)
         workflow = WorkflowTracker(execution_id=execution_id)
@@ -689,11 +688,11 @@ class MedhaOrchestrator:
             # -------------------------------------------------------------
             workflow.transition_to(WorkflowState.PLANNING)
             if frozen_plan is None:
-                planner = TaskPlanner(llm_client=self.client)
+                planner = TaskPlanner(llm_client=self.planner_client)
                 with self.tracker.operation("planning"):
                     plan: TaskPlan = await planner.create_plan(
                         task_description=user_input,
-                        max_subtasks=self.max_concurrency,
+                        max_subtasks=max_subtasks,
                     )
             else:
                 plan = frozen_plan.load_plan(user_input)
@@ -711,7 +710,7 @@ class MedhaOrchestrator:
             shared_context = SharedContext(task_id=execution_id, task_description=user_input)
 
             execution_engine = ExecutionEngine(
-                max_concurrency=self.max_concurrency,
+                max_concurrency=execution_concurrency,
                 timeout_seconds=self.timeout_seconds,
             )
             with self.tracker.operation("specialist"):
@@ -846,8 +845,6 @@ class MedhaOrchestrator:
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
                 if deliberation_report.termination_reason in {
                     DeliberationTerminationReason.AGENT_FAILURE,
-                    DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED,
-                    DeliberationTerminationReason.TASK_BUDGET_EXHAUSTED,
                     DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
                     DeliberationTerminationReason.TIMEOUT,
                     DeliberationTerminationReason.PROVIDER_FAILURE,
@@ -891,7 +888,7 @@ class MedhaOrchestrator:
                     exec_record.record_error("claim_extractor", diagnostic)
                     continue
 
-                with self.tracker.operation("claim_extraction", release_reserve_on_exit=False):
+                with self.tracker.operation("claim_extraction"):
                     outcome = await claim_extractor.extract_claims_with_diagnostics(
                         result=result,
                         task_id=execution_id,
@@ -1009,7 +1006,7 @@ class MedhaOrchestrator:
                         claims=list(exchange.introduced_claims),
                         assumptions=list(exchange.assumptions),
                     )
-                    with self.tracker.operation("claim_extraction", release_reserve_on_exit=False):
+                    with self.tracker.operation("claim_extraction"):
                         response_outcome = await claim_extractor.extract_claims_with_diagnostics(
                             result=response_task_result,
                             task_id=execution_id,
@@ -1091,8 +1088,6 @@ class MedhaOrchestrator:
                 if completed_tasks and execution_status == "SUCCESS":
                     execution_status = "PARTIAL_FAILURE"
 
-            self.tracker.release_operation_reserve("claim_extraction")
-
             if extraction_interruption is not None:
                 if isinstance(extraction_interruption, LLMQuotaExhaustedError):
                     status_reasons.append("claim_extraction_interrupted_provider_quota")
@@ -1114,7 +1109,7 @@ class MedhaOrchestrator:
                     )
                 if completed_tasks:
                     execution_status = "PARTIAL_FAILURE"
-            else:
+            elif policy.verification_enabled:
                 # Stages 4 and 5: audit and repair, with quota protection.
                 try:
                     workflow.transition_to(WorkflowState.AUDITING_CLAIMS)
@@ -1129,7 +1124,7 @@ class MedhaOrchestrator:
 
                         workflow.transition_to(WorkflowState.REPAIRING_CLAIMS)
                         repair_engine = RepairEngine(
-                            max_repair_iterations=self.max_repair_iterations,
+                            max_repair_iterations=max_repair_iterations,
                             llm_client=self.client,
                         )
                         repair_attempts = await repair_engine.execute_repair_loop(
@@ -1163,6 +1158,13 @@ class MedhaOrchestrator:
 
                 if reviewer is not None:
                     deterministic_check_results = list(reviewer.deterministic_checks)
+            else:
+                for claim in await ledger.get_all_claims(status=ClaimStatus.PENDING):
+                    await ledger.update_claim_status(
+                        claim_id=claim.claim_id,
+                        status=ClaimStatus.UNREVIEWED,
+                        reviewer_feedback="Adversarial review and repair were disabled for this run.",
+                    )
 
             if claim_extraction_errors and completed_tasks and execution_status == "SUCCESS":
                 execution_status = "PARTIAL_FAILURE"
@@ -1219,6 +1221,7 @@ class MedhaOrchestrator:
                         unresolved_questions=all_questions,
                         partial_execution_notice=partial_execution_notice,
                         deliberation_report=deliberation_report,
+                        review_performed=policy.verification_enabled,
                     )
 
             if execution_status == "FAILED":
@@ -1240,8 +1243,6 @@ class MedhaOrchestrator:
 
             total_duration = round(time.perf_counter() - start_perf, 3)
 
-            # Retrieve token usage
-            token_summary = await self.tracker.get_summary()
             provider_call_records = self.tracker.get_provider_call_records(execution_id)
             exec_record.metadata["provider_calls"] = [
                 call.model_dump(mode="json") for call in provider_call_records
@@ -1256,7 +1257,7 @@ class MedhaOrchestrator:
             # Finalize execution record and save structured log
             exec_record.metadata["final_answer"] = final_answer
             exec_record.metadata["execution_status_reasons"] = list(dict.fromkeys(status_reasons))
-            exec_record.finish(status=execution_status, token_usage=token_summary)
+            exec_record.finish(status=execution_status)
             exec_record.save()
 
             logger.info(
@@ -1275,7 +1276,6 @@ class MedhaOrchestrator:
                 provider_call_records=provider_call_records,
                 status=execution_status,
                 duration_seconds=total_duration,
-                token_usage=token_summary,
                 generated_agents=[a.get_summary() for a in agent_factory.list_agents()],
                 task_results=[r.model_dump() for r in task_results],
                 deliberation_report=deliberation_report,
@@ -1310,7 +1310,7 @@ class MedhaOrchestrator:
             if deliberation_report is not None:
                 exec_record.metadata["deliberation_report"] = deliberation_report.model_dump(mode="json")
             exec_record.metadata["execution_status_reasons"] = ["execution_cancelled"]
-            exec_record.finish(status="CANCELLED", token_usage=await self.tracker.get_summary())
+            exec_record.finish(status="CANCELLED")
             exec_record.save()
             raise
 
@@ -1335,7 +1335,6 @@ class MedhaOrchestrator:
             ]
             exec_record.save()
 
-            token_summary = await self.tracker.get_summary()
             all_claims_list = [c.model_dump() for c in await ledger.get_all_claims()]
             all_evidence_list = [e.model_dump() for e in await ledger.get_all_evidence()]
             v_report = (await ledger.generate_report()).model_dump()
@@ -1349,7 +1348,6 @@ class MedhaOrchestrator:
                 provider_call_records=provider_call_records,
                 status="FAILED",
                 duration_seconds=total_duration,
-                token_usage=token_summary,
                 task_results=[r.model_dump() for r in task_results],
                 deliberation_report=deliberation_report,
                 claim_extraction_errors=claim_extraction_errors,

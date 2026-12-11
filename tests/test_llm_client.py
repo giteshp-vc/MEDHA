@@ -19,7 +19,6 @@ from utils.retry import (
     LLMQuotaExhaustedError,
     LLMRateLimitError,
     LLMServerError,
-    LLMTokenBudgetExceededError,
     LLMTimeoutError,
 )
 from utils.token_tracker import TokenTracker
@@ -66,21 +65,6 @@ def test_request_too_large_is_not_retried():
     assert retryable is False
     assert isinstance(classified, LLMClientError)
     assert classified.status_code == 413
-
-
-@pytest.mark.parametrize(
-    "tpm, input_tokens, requested, expected",
-    [(0, 5000, 4096, 4096), (8000, 4000, 4096, 3200), (8000, 1000, 2048, 2048), (8000, 6000, 4096, 1200), (8000, 7900, 48, "raise")],
-)
-def test_groq_output_limit_fits_provider_tpm(monkeypatch, tpm, input_tokens, requested, expected):
-    import core.providers.groq_client as groq_module
-
-    monkeypatch.setattr(groq_module, "PROVIDER_TOKENS_PER_MINUTE", tpm)
-    if expected == "raise":
-        with pytest.raises(LLMTokenBudgetExceededError, match="no output headroom"):
-            GroqClient._fit_output_limit(input_tokens, requested)
-    else:
-        assert GroqClient._fit_output_limit(input_tokens, requested) == expected
 
 
 @pytest.mark.asyncio
@@ -254,7 +238,7 @@ async def test_gemini_missing_api_key_raises(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_groq_generate_text_success():
-    """Verify GroqClient.generate_text returns response and tracks token usage."""
+    """Verify GroqClient.generate_text returns output and records one request."""
     tracker = TokenTracker(name="groq_test")
     mock_sdk = MagicMock()
     mock_sdk.chat.completions.create = AsyncMock(
@@ -268,9 +252,6 @@ async def test_groq_generate_text_success():
 
     assert result == "Hello from Groq"
     summary = await tracker.get_summary()
-    assert summary["prompt_tokens"] == 12
-    assert summary["candidate_tokens"] == 18
-    assert summary["total_tokens"] == 30
     assert summary["successful_requests"] == 1
 
 
@@ -402,7 +383,7 @@ async def test_llm_call_budget_enforcement(monkeypatch):
     tracker = TokenTracker(name="budget_test")
     # Simulate tracker having made 25 requests
     for _ in range(25):
-        tracker.add_usage_sync(prompt_tokens=10, candidate_tokens=10)
+        tracker.record_success_sync()
 
     mock_sdk = MagicMock()
     client = GroqClient(api_key="mock_key", client=mock_sdk, token_tracker=tracker)
@@ -429,7 +410,7 @@ async def test_concurrent_call_budget_safety():
     # Simulate tracker having made (MAX_LLM_CALLS_PER_TASK - 3) calls
     pre_fill = max(0, MAX_LLM_CALLS_PER_TASK - 3)
     for _ in range(pre_fill):
-        tracker.add_usage_sync(prompt_tokens=10, candidate_tokens=10)
+        tracker.record_success_sync()
 
     mock_sdk = MagicMock()
 
@@ -462,224 +443,6 @@ async def test_concurrent_call_budget_safety():
 
 
 @pytest.mark.asyncio
-async def test_token_reservations_are_atomic_under_concurrent_calls():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={"synthesis": 20},
-    )
-    entered = 0
-    both_entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def reserved_call():
-        nonlocal entered
-        try:
-            async with tracker.track_call(estimated_input_tokens=20, max_output_tokens=20):
-                entered += 1
-                if entered == 2:
-                    both_entered.set()
-                await release.wait()
-                await tracker.add_usage(prompt_tokens=7, candidate_tokens=3, total_tokens=10)
-                return "accepted"
-        except LLMTokenBudgetExceededError:
-            return "denied"
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            tasks = [asyncio.create_task(reserved_call()) for _ in range(3)]
-            await both_entered.wait()
-            release.set()
-            outcomes = await asyncio.gather(*tasks)
-        summary = await tracker.get_summary()
-
-    assert outcomes.count("accepted") == 2
-    assert outcomes.count("denied") == 1
-    assert summary["local_task_token_budget"]["accounted_tokens"] == 20
-    assert summary["local_task_token_budget"]["reserved_tokens"] == 0
-    assert summary["local_task_token_budget"]["provider_daily_quota_known"] is False
-
-
-@pytest.mark.asyncio
-async def test_token_reservation_reconciles_to_actual_usage():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={},
-    )
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            async with tracker.track_call(estimated_input_tokens=40, max_output_tokens=20):
-                await tracker.add_usage(prompt_tokens=9, candidate_tokens=6, total_tokens=15)
-        summary = await tracker.get_summary()
-
-    assert summary["total_tokens"] == 15
-    assert summary["local_task_token_budget"]["accounted_tokens"] == 15
-    assert summary["local_task_token_budget"]["remaining_tokens"] == 85
-
-
-@pytest.mark.asyncio
-async def test_token_budget_exhaustion_prevents_provider_dispatch():
-    tracker = TokenTracker(
-        max_tokens_per_task=10,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=2048,
-        essential_token_reserves={},
-    )
-    mock_client = MagicMock()
-    mock_client.aio.models.generate_content = AsyncMock(
-        return_value=_create_mock_gemini_response("Should not be dispatched")
-    )
-    client = GeminiClient(api_key="mock_key", client=mock_client, token_tracker=tracker)
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            with pytest.raises(LLMTokenBudgetExceededError, match="Local task token budget"):
-                await client.generate_text("A small prompt", max_tokens=2048)
-        summary = await tracker.get_summary()
-
-    assert mock_client.aio.models.generate_content.call_count == 0
-    assert summary["failed_requests"] == 0
-
-
-@pytest.mark.asyncio
-async def test_nonessential_calls_cannot_consume_synthesis_reserve():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={
-            "claim_extraction": 20,
-            "verification": 20,
-            "synthesis": 30,
-        },
-    )
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            with pytest.raises(LLMTokenBudgetExceededError):
-                async with tracker.track_call(estimated_input_tokens=40, max_output_tokens=20):
-                    pytest.fail("Nonessential request should not enter the provider call.")
-        with tracker.operation("synthesis"):
-            async with tracker.track_call(estimated_input_tokens=10, max_output_tokens=20):
-                await tracker.add_usage(prompt_tokens=10, candidate_tokens=10, total_tokens=20)
-        summary = await tracker.get_summary()
-
-    assert summary["local_task_token_budget"]["accounted_tokens"] == 20
-
-
-@pytest.mark.asyncio
-async def test_per_call_input_limit_prevents_provider_dispatch():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=5,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={},
-    )
-    mock_client = MagicMock()
-    mock_client.aio.models.generate_content = AsyncMock()
-    client = GeminiClient(api_key="mock_key", client=mock_client, token_tracker=tracker)
-
-    with pytest.raises(LLMTokenBudgetExceededError, match="MAX_INPUT_TOKENS_PER_CALL"):
-        await client.generate_text("x" * 100)
-
-    mock_client.aio.models.generate_content.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_missing_usage_metadata_consumes_the_estimated_reservation():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={},
-    )
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            async with tracker.track_call(estimated_input_tokens=15, max_output_tokens=5):
-                await tracker.add_usage()
-        summary = await tracker.get_summary()
-
-    assert summary["local_task_token_budget"]["accounted_tokens"] == 20
-    assert summary["local_task_token_budget"]["reserved_tokens"] == 0
-    assert summary["local_task_token_budget"]["estimated_tokens_without_usage"] == 20
-    assert summary["local_task_token_budget"]["usage_diagnostics"]
-
-
-@pytest.mark.asyncio
-async def test_gemini_response_without_usage_metadata_preserves_local_estimate():
-    tracker = TokenTracker(
-        max_tokens_per_task=5000,
-        max_input_tokens_per_call=1000,
-        max_output_tokens_per_call=2048,
-        essential_token_reserves={},
-    )
-    mock_client = MagicMock()
-    mock_client.aio.models.generate_content = AsyncMock(
-        return_value=_create_mock_gemini_response("Response without usage", has_usage=False)
-    )
-    client = GeminiClient(api_key="mock_key", client=mock_client, token_tracker=tracker)
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            assert await client.generate_text("Short prompt", max_tokens=2048) == "Response without usage"
-        summary = await tracker.get_summary()
-
-    budget = summary["local_task_token_budget"]
-    assert budget["accounted_tokens"] > 0
-    assert budget["estimated_tokens_without_usage"] == budget["accounted_tokens"]
-    assert "usage metadata was missing or empty" in budget["usage_diagnostics"][0]
-
-
-@pytest.mark.asyncio
-async def test_failed_dispatched_call_without_usage_metadata_keeps_estimate():
-    tracker = TokenTracker(
-        max_tokens_per_task=100,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={},
-    )
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            with pytest.raises(RuntimeError, match="connection lost"):
-                async with tracker.track_call(estimated_input_tokens=15, max_output_tokens=5):
-                    raise RuntimeError("connection lost after dispatch")
-        summary = await tracker.get_summary()
-
-    budget = summary["local_task_token_budget"]
-    assert budget["accounted_tokens"] == 20
-    assert budget["estimated_tokens_without_usage"] == 20
-    assert "conservatively charged its 20-token estimate" in budget["usage_diagnostics"][0]
-
-
-@pytest.mark.asyncio
-async def test_actual_usage_over_local_budget_is_diagnosed_and_accounted():
-    tracker = TokenTracker(
-        max_tokens_per_task=50,
-        max_input_tokens_per_call=100,
-        max_output_tokens_per_call=20,
-        essential_token_reserves={},
-    )
-
-    async with tracker.task_budget():
-        with tracker.operation("specialist"):
-            with pytest.raises(LLMTokenBudgetExceededError, match="Actual provider usage"):
-                async with tracker.track_call(estimated_input_tokens=5, max_output_tokens=5):
-                    await tracker.add_usage(prompt_tokens=40, candidate_tokens=30, total_tokens=70)
-        summary = await tracker.get_summary()
-
-    budget = summary["local_task_token_budget"]
-    assert budget["accounted_tokens"] == 70
-    assert budget["budget_violations"]
-    assert "Provider daily quota is not observable" in budget["budget_violations"][0]
-    assert summary["total_tokens"] == 70
-
-
 @pytest.mark.asyncio
 async def test_call_budget_atomic_counting_no_double_counting():
     """Verify that in-flight, completed, and failed requests transition cleanly without double-counting."""
@@ -730,7 +493,7 @@ async def test_call_budget_atomic_counting_no_double_counting():
 
 @pytest.mark.asyncio
 async def test_gemini_generate_text_success():
-    """Verify GeminiClient.generate_text calls client and updates token tracker."""
+    """Verify GeminiClient.generate_text calls client and records a successful request."""
     tracker = TokenTracker(name="test")
     mock_client = MagicMock()
     mock_client.aio.models.generate_content = AsyncMock(
@@ -742,9 +505,7 @@ async def test_gemini_generate_text_success():
 
     assert result == "Hello from Gemini"
     summary = await tracker.get_summary()
-    assert summary["prompt_tokens"] == 15
-    assert summary["candidate_tokens"] == 25
-    assert summary["total_tokens"] == 40
+    assert summary["successful_requests"] == 1
     assert summary["successful_requests"] == 1
 
 

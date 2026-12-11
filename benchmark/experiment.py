@@ -36,7 +36,6 @@ class BenchmarkConfigurationSnapshot(BaseSchema):
         "Use provider-response revision metadata when supplied; otherwise the configured model identifier "
         "may be a mutable provider-managed alias."
     )
-    pricing_configuration: Dict[str, Any] = Field(default_factory=dict)
     runtime_configuration: Dict[str, Any] = Field(default_factory=dict)
     effective_provider_calls: List[Dict[str, Any]] = Field(default_factory=list)
     treatment_configuration: Dict[str, Any] = Field(default_factory=dict)
@@ -64,7 +63,7 @@ class MetricMeasurement(BaseSchema):
 
 
 class BenchmarkArmResult(BaseSchema):
-    """Serializable outcome, metrics, telemetry, and costs for one arm trial."""
+    """Serializable outcome, quality metrics, and request telemetry for one arm trial."""
 
     experiment_id: str
     task_block_id: str
@@ -91,10 +90,6 @@ class BenchmarkArmResult(BaseSchema):
     verification_metrics: Dict[str, Optional[float]] = Field(default_factory=dict)
     provider_call_records: List[ProviderCallRecord] = Field(default_factory=list)
     accounting: Optional[AccountingSnapshot] = None
-    cost: Dict[str, Any] = Field(default_factory=dict)
-    plan_preparation_cost: Dict[str, Any] = Field(default_factory=dict)
-    trial_execution_cost: Dict[str, Any] = Field(default_factory=dict)
-    end_to_end_cost: Dict[str, Any] = Field(default_factory=dict)
     telemetry_complete: bool = False
     dropped_provider_call_records: int = 0
     configuration: Optional[BenchmarkConfigurationSnapshot] = None
@@ -168,10 +163,8 @@ class BenchmarkExperiment(BaseSchema):
         "statistical_significance_claimed": False,
     })
     resource_accounting_policy: str = (
-        "AccountingSnapshot is authoritative for token usage and total/failed request counters; "
-        "provider-call records provide retry/fallback attribution and per-call configuration/status, "
-        "with dropped-record counts exposing telemetry lower bounds. CSV request counters also use "
-        "snapshot counters; retry/fallback counts are lower bounds when records were dropped."
+        "Provider-call records provide request status, retry/fallback attribution, and per-call "
+        "configuration. Dropped-record counts expose telemetry lower bounds."
     )
     statistical_significance_claimed: bool = False
 
@@ -181,7 +174,6 @@ class BenchmarkEvaluationResult(BaseSchema):
     aggregate_results: Dict[str, Any] = Field(default_factory=dict)
     operational_aggregates: Dict[str, Any] = Field(default_factory=dict)
     comparative_aggregates: Dict[str, Any] = Field(default_factory=dict)
-    actual_experiment_cost: Dict[str, Any] = Field(default_factory=dict)
     export_paths: Dict[str, str] = Field(default_factory=dict)
 
 

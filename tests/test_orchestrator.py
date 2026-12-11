@@ -7,6 +7,7 @@ import pytest
 from core.llm_client import GeminiClient
 from core.orchestrator import MedhaOrchestrator, MedhaResult
 from benchmark.treatments import get_treatment_preset
+from models.execution_policy import ExecutionMode
 from models.deliberation_models import (
     DeliberationExchange,
     DeliberationReport,
@@ -25,6 +26,55 @@ from utils.token_tracker import TokenTracker
 from utils.retry import LLMQuotaExhaustedError
 from verification.evidence_ledger import EvidenceLedger
 from verification.claim_extractor import ClaimExtractor
+
+
+@pytest.mark.parametrize(
+    ("mode", "max_specialists", "concurrency", "repairs", "dependencies", "deliberation"),
+    [
+        (ExecutionMode.LITE, 2, 2, 0, False, False),
+            (ExecutionMode.BALANCED, 3, 3, 0, True, False),
+            (ExecutionMode.FULL, 4, 4, 0, True, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_execution_mode_profiles_apply_without_changing_review_policy(
+    monkeypatch,
+    tmp_path,
+    mode,
+    max_specialists,
+    concurrency,
+    repairs,
+    dependencies,
+    deliberation,
+):
+    from config import settings
+
+    monkeypatch.setattr(settings, "MEDHA_EPHEMERAL_ROOT", tmp_path / "ephemeral")
+    monkeypatch.setattr(settings, "MEDHA_PERSISTENT_ROOT", tmp_path / "persistent")
+    orchestrator = MedhaOrchestrator(
+        llm_client=GeminiClient(api_key="mock-key", client=MagicMock()),
+        max_concurrency=4,
+        max_repair_iterations=2,
+        storage_mode="ephemeral",
+        execution_mode=mode.value,
+    )
+    captured = {}
+
+    async def run_profile(task, **kwargs):
+        captured.update(kwargs)
+        return MedhaResult(execution_id=kwargs["execution_id"], task=task, final_answer="answer")
+
+    orchestrator._run_task = AsyncMock(side_effect=run_profile)
+    result = await orchestrator.run_task("Mode profile test")
+
+    assert result.execution_mode == mode.value
+    assert captured["max_subtasks"] == max_specialists
+    assert captured["execution_concurrency"] == concurrency
+    assert captured["max_repair_iterations"] == repairs
+    assert captured["policy"].execution.honor_dependencies is dependencies
+    assert captured["policy"].verification_enabled is False
+    assert captured["policy"].synthesis_enabled is True
+    assert captured["policy"].deliberation_enabled is deliberation
 
 
 def test_frozen_plan_serialization_hash_and_loaded_copies_are_stable():
@@ -181,13 +231,11 @@ def _make_deliberation_report(execution_id, termination=DeliberationTerminationR
             round_number=1,
             exchange_ids=[exchange.exchange_id],
             message_count=2,
-            token_count=12,
         )],
         unresolved_disagreements=["The assertion remains unresolved."],
         diagnostics=["Mocked deliberation diagnostic."],
         termination_reason=termination,
         total_messages=2,
-        total_tokens=12,
     )
 
 
@@ -649,11 +697,8 @@ async def test_orchestrator_partial_failure_reports_partial_failure():
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_quota_exhaustion_during_verification_reports_partial_failure():
-    """CRITICAL TEST: Daily quota exhaustion during verification must stop subsequent LLM calls,
-
-    preserve completed specialist deliverables and claims, and report PARTIAL_FAILURE without crashing.
-    """
+async def test_normal_run_skips_adversarial_review_and_keeps_claims_unreviewed():
+    """Normal runs must not send reviewer calls and must label extracted claims unreviewed."""
     mock_client = MagicMock()
 
     plan_json = """{
@@ -688,7 +733,7 @@ async def test_orchestrator_quota_exhaustion_during_verification_reports_partial
         elif "Extract discrete" in prompt_str:
             return _mock_llm_response('{"claims": ["Kafka cluster achieves 100,000 msgs/sec."], "assumptions": []}')
         elif "AUDIT" in prompt_str:
-            # Simulate Groq daily token quota exhaustion on verification!
+            # This branch must remain unreachable for normal execution modes.
             raise LLMQuotaExhaustedError("Daily token quota limit exhausted on tokens per day (TPD): Limit 500,000 429")
         else:
             return _mock_llm_response(specialist_json)
@@ -700,22 +745,25 @@ async def test_orchestrator_quota_exhaustion_during_verification_reports_partial
     result = await orchestrator.run_task("Kafka pipeline task")
 
     assert isinstance(result, MedhaResult)
-    # Specialist completed, so status must be PARTIAL_FAILURE (not FAILED or crash!)
-    assert result.status == "PARTIAL_FAILURE"
-    assert "verification_interrupted_provider_quota" in result.execution_status_reasons
+    assert result.status == "SUCCESS"
+    assert "verification_interrupted_provider_quota" not in result.execution_status_reasons
     # Specialist deliverable must be preserved
     assert len(result.task_results) == 1
     assert "Kafka cluster with 12 partitions" in result.task_results[0]["output"]
     # Claims must be preserved
     assert len(result.claims) >= 1
-    # Unfinished claim must be explicitly marked UNREVIEWED (audit interrupted), NOT falsely accepted or counted as reviewed
+    # Claims are explicitly unreviewed because normal runs skip adversarial review.
     for c in result.claims:
         assert c["status"] == "UNREVIEWED"
-        assert "quota" in (c.get("reviewer_feedback") or "").lower()
+        assert "disabled" in (c.get("reviewer_feedback") or "").lower()
     assert len(result.verification_report.get("unreviewed_claims", [])) >= 1
-    # Final answer must be produced, disclosing quota interruption
     assert result.final_answer is not None
     assert len(result.final_answer) > 50
+    audit_prompts = [
+        str(call.kwargs.get("contents", ""))
+        for call in mock_client.aio.models.generate_content.await_args_list
+    ]
+    assert not any("AUDIT" in prompt for prompt in audit_prompts)
 
 
 @pytest.mark.asyncio
@@ -955,12 +1003,9 @@ async def test_deterministic_synthesis_includes_deliberation_claim_status_and_di
 @pytest.mark.asyncio
 async def test_synthesis_prompt_trims_long_deliverables_but_keeps_claims(monkeypatch):
     from agents.synthesizer_agent import SynthesizerAgent
-    from config import settings
 
-    monkeypatch.setattr(settings, "MAX_INPUT_TOKENS_PER_CALL", 12000)
-    monkeypatch.setattr(settings, "PROVIDER_TOKENS_PER_MINUTE", 8000)
     client = MagicMock()
-    client.get_token_tracker.return_value = TokenTracker(name="synthesis_trim_test", essential_token_reserves={})
+    client.get_token_tracker.return_value = TokenTracker(name="synthesis_trim_test")
     client.generate_text = AsyncMock(return_value="## Direct Answer\nOK")
     report = VerificationReport(
         total_claims=1,
@@ -980,7 +1025,7 @@ async def test_synthesis_prompt_trims_long_deliverables_but_keeps_claims(monkeyp
     )
 
     kwargs = client.generate_text.await_args.kwargs
-    assert TokenTracker.estimate_tokens(kwargs["prompt"] + kwargs["system_instruction"]) <= int(8000 * 0.9) - 1536
+    assert len(kwargs["prompt"]) < 4 * 20000
     assert "This accepted claim must survive trimming." in kwargs["prompt"]
     assert "deliverable truncated to fit the model context" in kwargs["prompt"]
 
@@ -1031,7 +1076,7 @@ async def test_deliberation_response_claim_is_registered_and_reviewed_independen
     claim = result.claims[0]
     exchange = result.deliberation_report.exchanges[0]
     assert exchange.introduced_claim_ids == [claim["claim_id"]]
-    assert claim["status"] == ClaimStatus.PENDING
+    assert claim["status"] == ClaimStatus.UNREVIEWED
     assert {source["source_kind"] for source in claim["source_provenance"] if "source_kind" in source} == {
         "DELIBERATION_RESPONSE"
     }
@@ -1041,13 +1086,8 @@ async def test_deliberation_response_claim_is_registered_and_reviewed_independen
     )
     assert response_source["parent_claim_id"] == claim["claim_id"]
     assert claim["unverified_evidence_references"] == ["unverified-source"]
-    assert len(captured["claims_at_review"]) == 1
-    assert captured["claims_at_review"][0].status == ClaimStatus.PENDING
-    assert captured["evidence_at_review"][claim["claim_id"]] == []
-    reviewer_context = captured["review_kwargs"]["deliberation_context"]
-    assert "UNVERIFIED CONTEXT ONLY; NOT REGISTERED EVIDENCE" in reviewer_context
-    assert "The response clarifies scope only." in reviewer_context
-    assert "unverified-source" in reviewer_context
+    assert "claims_at_review" not in captured
+    assert captured["synthesis_kwargs"]["review_performed"] is False
     assert captured["synthesis_kwargs"]["deliberation_report"] is result.deliberation_report
 
 
@@ -1141,7 +1181,7 @@ async def test_orchestrator_runs_deliberation_between_specialists_and_claim_extr
     assert coordinator_kwargs["token_tracker"] is orchestrator.tracker
     assert result.deliberation_report is not None
     assert result.deliberation_report.exchanges[0].response_message_id == "msg_response"
-    assert result.claims[0]["status"] == ClaimStatus.PENDING
+    assert result.claims[0]["status"] == ClaimStatus.UNREVIEWED
     assert any(stage["stage"] == "DELIBERATING" for stage in result.workflow_stages)
     assert saved_records[0]["metadata"]["deliberation_report"]["execution_id"] == result.execution_id
 
@@ -1293,8 +1333,6 @@ async def test_coordinator_cancellation_stops_before_claim_extraction(monkeypatc
     "termination_reason",
     [
         DeliberationTerminationReason.AGENT_FAILURE,
-        DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED,
-        DeliberationTerminationReason.TASK_BUDGET_EXHAUSTED,
         DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED,
         DeliberationTerminationReason.PROVIDER_FAILURE,
         DeliberationTerminationReason.TIMEOUT,

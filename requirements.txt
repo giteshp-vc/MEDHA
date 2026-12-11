@@ -7,6 +7,9 @@ google-genai
 # Groq API
 groq
 
+# Local experiment UI
+streamlit
+
 # Data validation and structured models
 pydantic
 

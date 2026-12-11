@@ -152,7 +152,7 @@ Only as a separately versioned factor. Retrieval and source packets must be iden
 
 **“What is the biggest risk?”** False confidence from model-based review when evidence retrieval is absent or insufficient.
 
-**“What is next?”** Validate retrieval against a known-source set; add deterministic checks suited to specific claim classes; freeze pilot tasks and rubric; set cost/time ceilings; run an authorized feasibility pilot; do not make superiority claims without independent evaluation.
+**“What is next?”** Validate retrieval against a known-source set; add deterministic checks suited to specific claim classes; freeze pilot tasks and rubric; set request/time ceilings and provider-side billing alerts; run an authorized feasibility pilot; do not make superiority claims without independent evaluation.
 
 ## Useful commands
 
@@ -215,7 +215,7 @@ The plan divides a broad task into narrower responsibilities. It can make covera
 
 ### Are the agents independent?
 
-They are separate role instances, not separate independent intelligence systems. In the current configuration, they generally share Groq `openai/gpt-oss-20b`. A different reviewer model/provider could reduce correlated errors, but it would add cost/configuration variables and must be fixed across benchmark arms.
+They are separate role instances, not separate independent intelligence systems. In the current configuration, they generally share Groq `openai/gpt-oss-20b`. A different reviewer model/provider could reduce correlated errors, but it would add provider-request and configuration variables and must be fixed across benchmark arms.
 
 ### What is the MessageBus?
 
@@ -316,7 +316,7 @@ B-to-C is a bundled contrast, not an isolated message-bus test. The arm definiti
 
 ### Is the benchmark ready to prove MEDHA is better?
 
-No. It is an exploratory feasibility design, not a significance test. The legacy five-case dataset is not approved as pilot data; exact tasks, source packets, human scoring, cost ceilings, and authorization remain open. The evaluator's automated quality metrics are proxies, not factual correctness.
+No. It is an exploratory feasibility design, not a significance test. The legacy five-case dataset is not approved as pilot data; exact tasks, source packets, human scoring, request/time ceilings, provider-side billing controls, and authorization remain open. The evaluator's automated quality metrics are proxies, not factual correctness.
 
 ### Can retrieval be added to the existing benchmark?
 
@@ -324,7 +324,7 @@ Yes, but it is a separate experimental factor. Keep retrieval and source packets
 
 ## Quick reference: active workspace configuration
 
-The non-secret values last read from this workspace included Groq `openai/gpt-oss-20b`, reasoning effort `low`, concurrency `1`, max calls `40`, task token budget `120000`, output cap `4096`, Groq TPM cap `8000`, review batch size `2`, claim cap `15`, repair limit `3` per iteration and `2` iterations, deliberation timeout `90s` and token cap `8192`, and `VERIFICATION_MODE=general`. Settings can change through `.env`; never put API keys in presentations, reports, or source control.
+The non-secret values last read from this workspace included Groq `openai/gpt-oss-20b`, reasoning effort `low`, concurrency `1`, max calls `40`, output cap `4096`, review batch size `2`, claim cap `15`, repair limit `3` per iteration and `2` iterations, deliberation timeout `90s`, and `VERIFICATION_MODE=general`. MEDHA does not calculate token usage or dollar costs. Settings can change through `.env`; never put API keys in presentations, reports, or source control.
 
 ## Useful commands
 

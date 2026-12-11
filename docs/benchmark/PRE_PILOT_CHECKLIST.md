@@ -10,8 +10,8 @@
 - [ ] In a secure local environment, verify active provider/model IDs and stage-specific temperatures/limits without copying secrets into artifacts.
 - [ ] Confirm operator model label is not misrepresented as a provider-attested immutable revision.
 - [ ] Freeze explicit request timeout or document provider SDK default; document planned-run execution deadline and deliberation limit separately.
-- [ ] Freeze retry configuration, per-execution call/token budgets, maximum concurrency, repair limit, and deliberation settings.
-- [ ] Obtain an explicit per-experiment provider-request ceiling, wall-clock ceiling, and monetary ceiling or mark monetary cost unavailable. Verify that stop limits can actually be enforced; the current code has per-execution limits but no global experiment cap/deadline.
+- [ ] Freeze retry configuration, per-execution request limits, maximum concurrency, repair limit, and deliberation settings.
+- [ ] Obtain an explicit per-experiment provider-request ceiling and wall-clock ceiling. Verify that stop limits can actually be enforced; the current code has per-execution limits but no global experiment cap/deadline. Use provider billing controls for spend limits; MEDHA does not calculate cost.
 
 ## Dataset and Scoring
 
@@ -30,8 +30,7 @@
 - [ ] Confirm no stage/call metadata is missing and no provider-call records were dropped; otherwise do not authorize a comparative run.
 - [ ] Freeze task-block order and repetition count. A complete four-sequence cycle is counterbalancing, not proof of statistical significance.
 - [ ] Freeze failure, timeout, retry, interruption, missing-arm, exclusion, and rerun rules; original failures must remain in records.
-- [ ] Validate JSON/CSV consistency, null costs, request/failure counters, compatibility reasons, and lower-bound flags on synthetic data.
-- [ ] Confirm planner/setup cost is counted once in actual expenditure and separately allocated in end-to-end comparisons.
+- [ ] Validate JSON/CSV consistency, request/failure counters, compatibility reasons, and lower-bound flags on synthetic data.
 
 ## Security and Authorization
 

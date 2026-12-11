@@ -19,7 +19,6 @@ from benchmark.experiment import (
     WILLIAMS_SEQUENCES,
     balanced_sequence,
 )
-from benchmark.four_arm import _cost_for
 from benchmark.four_arm import FourArmBenchmark
 from benchmark.treatments import BenchmarkArm
 from models.provider_call import ProviderCallRecord
@@ -29,7 +28,6 @@ from models.provider_call import (
     AccountingSnapshot,
     ProviderCallRecord,
     ProviderCallStatus,
-    ProviderUsageSource,
 )
 from models.task_models import SubTask, TaskPlan
 
@@ -37,7 +35,6 @@ from models.task_models import SubTask, TaskPlan
 def _snapshot(
     context,
     *,
-    total_tokens=12,
     dropped=0,
     model="mock-model",
     model_version="v1",
@@ -62,28 +59,13 @@ def _snapshot(
         model_version=model_version,
         model_version_source=model_version_source,
         temperature=0.2,
-        input_token_limit=1000,
-        output_token_limit=100,
         timeout_seconds=timeout_seconds,
         timeout_source=timeout_source,
-        prompt_tokens=8,
-        candidate_tokens=4,
-        total_tokens=12,
-        usage_source=ProviderUsageSource.PROVIDER_REPORTED,
         status=ProviderCallStatus.SUCCEEDED,
     )
     return AccountingSnapshot(
         context=context,
         duration_seconds=0.01,
-        token_usage={
-            "prompt_tokens": 8,
-            "candidate_tokens": 4,
-            "total_tokens": total_tokens,
-            "accounted_total_tokens": total_tokens,
-            "usage_source": "provider",
-            "total_requests": 1 + dropped,
-            "failed_requests": 0,
-        },
         provider_calls=[call],
         dropped_provider_call_records=dropped,
     )
@@ -121,7 +103,6 @@ class FakeBaseline:
             duration_seconds=0.1,
             success=self.success,
             error=self.error,
-            token_usage={},
             accounting=_snapshot(
                 context,
                 model=self.effective_model,
@@ -139,9 +120,6 @@ def _configuration():
         "model": "mock-model",
         "model_version": "v1",
         "temperature": 0.2,
-        "input_token_limit": 1000,
-        "output_token_limit": 100,
-        "task_token_budget": 10000,
         "call_budget": 10,
     }
 
@@ -176,8 +154,6 @@ def _compatibility_experiment(stage_profiles, dropped_by_arm=None):
                 provider=profile.get("provider", "groq"),
                 model=profile.get("model", "mock-model"),
                 temperature=profile.get("temperature", 0.2),
-                input_token_limit=profile.get("input_token_limit", 1000),
-                output_token_limit=profile.get("output_token_limit", 100),
                 timeout_seconds=profile.get("timeout_seconds"),
                 timeout_source=profile.get("timeout_source", "provider_sdk_default"),
                 stage=profile.get("stage"),
@@ -204,10 +180,6 @@ def _compatibility_experiment(stage_profiles, dropped_by_arm=None):
             accounting=AccountingSnapshot(
                 context=context,
                 duration_seconds=1.0,
-                token_usage={
-                    "total_requests": len(records) + dropped,
-                    "failed_requests": 0,
-                },
                 provider_calls=records,
                 dropped_provider_call_records=dropped,
             ),
@@ -245,8 +217,6 @@ def _compatibility_experiment(stage_profiles, dropped_by_arm=None):
         model="mock-model",
         model_version_source="unavailable",
         temperature=0.2,
-        input_token_limit=1000,
-        output_token_limit=100,
         timeout_source="provider_sdk_default",
         stage="planning",
         status=ProviderCallStatus.SUCCEEDED,
@@ -254,7 +224,6 @@ def _compatibility_experiment(stage_profiles, dropped_by_arm=None):
     planning_accounting = AccountingSnapshot(
         context=plan_context,
         duration_seconds=1.0,
-        token_usage={"total_requests": 1, "failed_requests": 0},
         provider_calls=[planner_call],
     )
     experiment = BenchmarkExperiment(
@@ -355,7 +324,6 @@ class FakeOrchestrator:
                 else self.result_status
             ),
             duration_seconds=0.2,
-            token_usage={},
             error=None,
             verification_report={
                 "total_claims": 2,
@@ -559,9 +527,6 @@ def test_smoke_fixture_operational_aggregates_include_incompatible_attempts(tmp_
     assert operational["DEPENDENCY_AWARE"]["provider_request_count"]["value"] == 12
     assert sum(arm["provider_request_count"]["value"] for arm in operational.values()) == 28
     assert sum(arm["failed_provider_request_count"]["value"] for arm in operational.values()) == 5
-    assert sum(arm["tokens"]["total_tokens"]["value"] for arm in operational.values()) == 97173
-    assert sum(arm["tokens"]["estimated_tokens"]["value"] for arm in operational.values()) == 21721
-    assert sum(arm["tokens"]["provider_reported_total_tokens"]["value"] for arm in operational.values()) == 75452
     assert operational["BASELINE"]["success_rate"] == 1.0
     assert comparative["BASELINE"]["success_rate"] is None
     assert comparative["BASELINE"]["answer_quality_metrics"]["answer_completeness"]["value"] is None
@@ -572,8 +537,6 @@ def test_smoke_fixture_operational_aggregates_include_incompatible_attempts(tmp_
     assert comparative["BASELINE"]["answer_quality_metrics"]["answer_completeness"]["missing_count"] == 1
     assert legacy["BASELINE"]["success_rate"] == 1.0
     assert legacy["INDEPENDENT_PARALLEL"]["failure_or_interruption_count"] == 1
-    assert operational["BASELINE"]["trial_execution_cost"]["amount_usd"] is None
-    assert operational["BASELINE"]["trial_execution_cost"]["unknown_cost_count"] == 1
     csv_path = tmp_path / "smoke-operational.csv"
     FourArmBenchmark._write_csv(csv_path, experiment)
     csv_rows = list(csv.DictReader(csv_path.open(encoding="utf-8", newline="")))
@@ -583,29 +546,7 @@ def test_smoke_fixture_operational_aggregates_include_incompatible_attempts(tmp_
     assert sum(int(row["failed_provider_request_count"]) for row in csv_rows) == sum(
         item["failed_provider_request_count"] for item in fixture["trials"]
     ) == sum(arm["failed_provider_request_count"]["value"] for arm in operational.values())
-    assert all(row["trial_execution_cost_usd"] == "null" for row in csv_rows)
     assert all(row["compatibility_status"] == "INCOMPATIBLE" for row in csv_rows)
-
-
-@pytest.mark.parametrize("usage_source", ["estimated", "mixed"])
-def test_cost_does_not_price_estimated_or_mixed_usage_as_zero(usage_source):
-    cost = _cost_for(
-        {
-            "usage_source": usage_source,
-            "prompt_tokens": 0,
-            "candidate_tokens": 0,
-            "total_tokens": 0,
-            "estimated_tokens_without_usage": 75,
-            "accounted_total_tokens": 75,
-        },
-        {"provider": "groq", "model": "mock-model"},
-        {"groq:mock-model": {
-            "input_per_million_usd": 1.0,
-            "output_per_million_usd": 2.0,
-        }},
-    )
-    assert cost["status"] == usage_source
-    assert cost["amount_usd"] is None
 
 
 def test_missing_model_revision_and_sdk_default_timeout_are_nonblocking_limitations():
@@ -709,19 +650,6 @@ def test_shared_stage_temperature_mismatch_is_incompatible(stage, profiles, diff
     assert difference_key in snapshot.compatibility_differences["shared_stage_provider_call_profiles"]
 
 
-def test_shared_stage_token_limit_mismatch_is_incompatible():
-    profiles = _stage_profiles()
-    profiles["DEPENDENCY_AWARE"][0]["output_token_limit"] = 80
-    experiment = _compatibility_experiment(profiles)
-
-    FourArmBenchmark._apply_effective_configuration_compatibility(experiment, {})
-
-    assert experiment.configuration_snapshots["BASELINE"].compatible is False
-    assert "specialist_execution" in experiment.configuration_snapshots[
-        "BASELINE"
-    ].compatibility_differences["shared_stage_provider_call_profiles"]
-
-
 def test_synthesis_temperature_mismatch_is_incompatible():
     profiles = _stage_profiles()
     profiles["FULL_MEDHA"][2]["temperature"] = 0.4
@@ -731,19 +659,6 @@ def test_synthesis_temperature_mismatch_is_incompatible():
 
     assert experiment.configuration_snapshots["BASELINE"].compatibility_status == "INCOMPATIBLE"
     assert "synthesis" in experiment.configuration_snapshots[
-        "BASELINE"
-    ].compatibility_differences["shared_stage_provider_call_profiles"]
-
-
-def test_input_token_limit_mismatch_is_incompatible():
-    profiles = _stage_profiles()
-    profiles["DEPENDENCY_AWARE"][0]["input_token_limit"] = 900
-    experiment = _compatibility_experiment(profiles)
-
-    FourArmBenchmark._apply_effective_configuration_compatibility(experiment, {})
-
-    assert experiment.configuration_snapshots["BASELINE"].compatibility_status == "INCOMPATIBLE"
-    assert "specialist_execution" in experiment.configuration_snapshots[
         "BASELINE"
     ].compatibility_differences["shared_stage_provider_call_profiles"]
 
@@ -873,7 +788,6 @@ def test_present_planning_snapshot_without_provider_call_is_not_applicable():
         ("provider", "groq", "gemini"),
         ("model", "model-a", "model-b"),
         ("temperature", 0.2, 0.4),
-        ("output_token_limit", 2048, 1024),
         ("provider_request_timeout_seconds", 10.0, 20.0),
     ],
 )
@@ -925,7 +839,6 @@ def test_operational_aggregates_preserve_partial_telemetry_denominators():
         "success": True,
         "quality_eligible": True,
         "configuration": BenchmarkConfigurationSnapshot(compatible=True),
-        "trial_execution_cost": {"amount_usd": None, "status": "unknown"},
     }
     known = BenchmarkArmResult(
         **common,
@@ -952,18 +865,13 @@ def test_operational_aggregates_preserve_partial_telemetry_denominators():
         "missing_count": 2,
         "missingness_reason": "request count unavailable from snapshot or complete records",
     }
-    assert operational["tokens"]["input_tokens"]["value"] == 9
-    assert operational["tokens"]["input_tokens"]["available_attempt_count"] == 1
-    assert operational["tokens"]["input_tokens"]["missing_count"] == 1
-
     empty = FourArmBenchmark._aggregate_operational([])
     assert empty["attempt_count"] == 0
     assert empty["provider_request_count"]["value"] is None
-    assert empty["tokens"]["total_tokens"]["value"] is None
     assert empty["latency"]["average_seconds"] is None
 
 
-def test_snapshot_request_and_failure_counts_reconcile_with_csv_when_records_truncated(tmp_path):
+def test_request_counts_are_lower_bounds_when_provider_records_are_truncated(tmp_path):
     context = AccountingContext(
         experiment_id="truncated-counts",
         task_block_id="block-1",
@@ -977,22 +885,11 @@ def test_snapshot_request_and_failure_counts_reconcile_with_csv_when_records_tru
         provider="groq",
         model="mock-model",
         temperature=0.2,
-        input_token_limit=1000,
-        output_token_limit=100,
         status=ProviderCallStatus.FAILED,
     )
     accounting = AccountingSnapshot(
         context=context,
         duration_seconds=1.0,
-        token_usage={
-            "prompt_tokens": 9,
-            "candidate_tokens": 3,
-            "total_tokens": 12,
-            "accounted_total_tokens": 12,
-            "usage_source": "provider",
-            "total_requests": 5,
-            "failed_requests": 2,
-        },
         provider_calls=[retained_call],
         dropped_provider_call_records=4,
     )
@@ -1010,7 +907,7 @@ def test_snapshot_request_and_failure_counts_reconcile_with_csv_when_records_tru
         status="FAILED",
         success=False,
         quality_eligible=False,
-        execution_metrics={"provider_request_count": 5.0, "provider_failure_count": 2.0},
+        execution_metrics={"provider_request_count": 1.0, "provider_failure_count": 1.0},
         operational_telemetry=FourArmBenchmark._provider_request_counts(
             accounting,
             [retained_call],
@@ -1019,8 +916,6 @@ def test_snapshot_request_and_failure_counts_reconcile_with_csv_when_records_tru
         provider_call_records=[retained_call],
         accounting=accounting,
         dropped_provider_call_records=4,
-        trial_execution_cost={"amount_usd": None, "status": "unknown"},
-        end_to_end_cost={"amount_usd": None, "status": "unknown"},
         configuration=BenchmarkConfigurationSnapshot(
             compatible=False,
             compatibility_status="INDETERMINATE",
@@ -1053,17 +948,16 @@ def test_snapshot_request_and_failure_counts_reconcile_with_csv_when_records_tru
     FourArmBenchmark._write_csv(csv_path, experiment)
     row = next(csv.DictReader(csv_path.open(encoding="utf-8", newline="")))
 
-    assert result.operational_telemetry["total_requests"] == 5
-    assert result.operational_telemetry["failed_requests"] == 2
-    assert operational["provider_request_count"]["value"] == 5
-    assert operational["failed_provider_request_count"]["value"] == 2
-    assert row["provider_request_count"] == "5"
-    assert row["failed_provider_request_count"] == "2"
-    assert row["provider_failure_count"] == "2"
+    assert result.operational_telemetry["total_requests"] == 1
+    assert result.operational_telemetry["failed_requests"] == 1
+    assert operational["provider_request_count"]["value"] == 1
+    assert operational["failed_provider_request_count"]["value"] == 1
+    assert row["provider_request_count"] == "1"
+    assert row["failed_provider_request_count"] == "1"
+    assert row["provider_failure_count"] == "1"
     assert row["retry_counts_are_lower_bounds"] == "True"
     assert row["compatibility_status"] == "INDETERMINATE"
     assert "dropped" in row["compatibility_exclusion_reason"].lower()
-    assert row["end_to_end_cost_usd"] == "null"
 
 
 def test_pooled_verification_rate_differs_from_trial_mean_and_excludes_unreviewed():
@@ -1148,10 +1042,6 @@ async def test_four_arm_experiment_reuses_plan_isolates_trials_and_exports(tmp_p
         dataset_path=dataset_path,
         baseline_runner=baseline,
         medha_runner=medha,
-        pricing={"groq:mock-model": {
-            "input_per_million_usd": 1.0,
-            "output_per_million_usd": 2.0,
-        }},
     )
 
     result = await evaluator.run_experiment(
@@ -1195,18 +1085,8 @@ async def test_four_arm_experiment_reuses_plan_isolates_trials_and_exports(tmp_p
     assert not dependency_trial.telemetry_complete
     assert result.aggregate_results["BASELINE"]["verification_metrics"]["support_rate"] is None
     assert result.experiment.scoring_policy["factual_correctness"] is None
-    assert result.aggregate_results["DEPENDENCY_AWARE"]["provider_request_count"] == 2
+    assert result.aggregate_results["DEPENDENCY_AWARE"]["provider_request_count"] == 1
     assert result.operational_aggregates["DEPENDENCY_AWARE"]["retry_and_fallback_counts_are_lower_bounds"] is True
-
-    plan_amount = (
-        block.plan_preparation_accounting.token_usage["prompt_tokens"] * 1.0
-        + block.plan_preparation_accounting.token_usage["candidate_tokens"] * 2.0
-    ) / 1_000_000
-    trial_amount = 8 * 1.0 / 1_000_000 + 4 * 2.0 / 1_000_000
-    assert result.actual_experiment_cost["amount_usd"] == pytest.approx(plan_amount + trial_amount * 4)
-    for arm in ("INDEPENDENT_PARALLEL", "DEPENDENCY_AWARE", "FULL_MEDHA"):
-        trial = next(item.result for item in block.trials if item.arm_id == arm)
-        assert trial.end_to_end_cost["amount_usd"] == pytest.approx(plan_amount + trial_amount)
 
     json_path = tmp_path / "exports" / "four-arm-test.json"
     csv_path = tmp_path / "exports" / "four-arm-test.csv"
@@ -1221,8 +1101,8 @@ async def test_four_arm_experiment_reuses_plan_isolates_trials_and_exports(tmp_p
     assert len(rows) == 4
     assert len({row["trial_id"] for row in rows}) == 4
     assert next(row for row in rows if row["arm_id"] == "BASELINE")["verification_support_rate"] == "null"
-    assert rows[0]["total_tokens"] == "12"
-    assert rows[0]["usage_source"] == "provider"
+    assert rows[0]["provider_request_count"] == "1"
+    assert "total_tokens" not in rows[0]
     assert rows[0]["answer_completeness_eligible_count"] == "1"
 
     with pytest.raises(FileExistsError):
@@ -1297,8 +1177,6 @@ async def test_multiple_blocks_and_repetitions_rotate_full_balanced_cycle(tmp_pa
     assert len(trials) == 16
     assert len({trial.trial_id for trial in trials}) == 16
     assert result.experiment.schedule_cycle_complete is True
-    assert result.actual_experiment_cost["amount_usd"] is None
-    assert result.actual_experiment_cost["status"] == "unknown"
 
 
 @pytest.mark.asyncio

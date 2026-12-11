@@ -24,7 +24,6 @@ class MedhaBenchmarkRunner:
         )
 
     def benchmark_configuration(self) -> Dict[str, Any]:
-        tracker = self.orchestrator.tracker
         client = self.orchestrator.client
         return {
             "provider": client.__class__.__name__.replace("Client", "").lower(),
@@ -32,9 +31,6 @@ class MedhaBenchmarkRunner:
             "model_version": getattr(settings, "MODEL_VERSION", "unknown"),
             "provider_request_timeout_seconds": settings.PROVIDER_REQUEST_TIMEOUT_SECONDS,
             "temperature": 0.2,
-            "input_token_limit": tracker.max_input_tokens_per_call,
-            "output_token_limit": tracker.max_output_tokens_per_call,
-            "task_token_budget": tracker.max_tokens_per_task,
             "call_budget": settings.MAX_LLM_CALLS_PER_TASK,
         }
 

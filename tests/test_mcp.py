@@ -26,7 +26,6 @@ def _create_sample_medha_result(exec_id: str = "exec_test_mcp") -> MedhaResult:
         status="COMPLETED",
         storage_mode="persistent",
         duration_seconds=5.2,
-        token_usage={"total_tokens": 500},
         generated_agents=[{"agent_id": "a1", "role": "Architect", "status": "COMPLETED"}],
         task_results=[{"subtask_id": "T1", "role": "Architect", "output": "Done"}],
         claims=[{"claim_id": "c1", "claim_text": "Claim 1", "status": "SUPPORTED"}],
@@ -108,7 +107,6 @@ async def test_run_baseline_impl():
         "task": "Test baseline",
         "answer": "Direct answer from single agent",
         "duration_seconds": 1.5,
-        "token_usage": {"total_tokens": 100},
         "model": "gemini-3.8-flash",
     }
     mock_baseline.run = AsyncMock(return_value=baseline_result)

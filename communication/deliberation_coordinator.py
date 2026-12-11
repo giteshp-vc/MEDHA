@@ -15,7 +15,6 @@ from config.settings import (
     MAX_DELIBERATION_MESSAGES_PER_AGENT,
     MAX_DELIBERATION_ROUNDS,
     MAX_EXCHANGES_PER_CLAIM,
-    MAX_DELIBERATION_TOKENS,
 )
 from core.agent_factory import AgentFactory
 from models.deliberation_models import (
@@ -30,14 +29,13 @@ from models.deliberation_models import (
     DeliberationTriggerType,
     SuppressedDeliberationTrigger,
 )
-from models.provider_call import ProviderCallRecord, ProviderUsageSource
+from models.provider_call import ProviderCallRecord
 from models.schemas import MessageType, TaskStatus
 from models.task_models import TaskPlan, TaskResult
 from utils.retry import (
     LLMError,
     LLMBudgetExceededError,
     LLMTimeoutError,
-    LLMTokenBudgetExceededError,
 )
 from utils.token_tracker import TokenTracker
 
@@ -99,7 +97,6 @@ class DeliberationCoordinator:
         max_exchanges_per_claim: int = MAX_EXCHANGES_PER_CLAIM,
         max_messages: int = MAX_DELIBERATION_MESSAGES,
         max_messages_per_agent: int = MAX_DELIBERATION_MESSAGES_PER_AGENT,
-        max_tokens: int = MAX_DELIBERATION_TOKENS,
         timeout_seconds: float = DELIBERATION_TIMEOUT_SECONDS,
     ):
         if min(
@@ -107,7 +104,6 @@ class DeliberationCoordinator:
             max_exchanges_per_claim,
             max_messages,
             max_messages_per_agent,
-            max_tokens,
         ) < 1:
             raise ValueError("Deliberation coordinator limits must be positive.")
         if timeout_seconds <= 0:
@@ -129,10 +125,7 @@ class DeliberationCoordinator:
         self.max_exchanges_per_claim = max_exchanges_per_claim
         self.max_messages = max_messages
         self.max_messages_per_agent = max_messages_per_agent
-        self.max_tokens = max_tokens
         self.timeout_seconds = timeout_seconds
-        self._tokens_used = 0
-        self._token_source = "unknown"
         self._started_at = 0.0
         self._termination_hint: Optional[DeliberationTerminationReason] = None
         self._agent_message_counts: Counter[str] = Counter()
@@ -143,14 +136,10 @@ class DeliberationCoordinator:
 
     async def run(self) -> DeliberationReport:
         """Evaluate triggers and execute bounded response exchanges sequentially."""
-        summary = await self.token_tracker.get_summary()
-        if "local_task_token_budget" in summary:
-            return await self._run_with_active_budget()
-        async with self.token_tracker.task_budget():
-            return await self._run_with_active_budget()
+        return await self._run_with_active_budget()
 
     async def _run_with_active_budget(self) -> DeliberationReport:
-        """Execute deliberation within the caller's or coordinator-owned task budget."""
+        """Execute deliberation within round, exchange, message, and time limits."""
         if self._has_run:
             raise RuntimeError("A DeliberationCoordinator instance can only run once.")
         self._has_run = True
@@ -221,7 +210,6 @@ class DeliberationCoordinator:
                 for message in self.message_bus.get_history(task_id=self.execution_id)
                 if message.metadata.get("deliberation_exchange")
             )
-            report.total_tokens = self._tokens_used
             report.trigger_count = len(report.triggers)
             report.suppressed_trigger_count = len(report.suppressed_triggers)
             report.coalesced_duplicate_trigger_count = sum(
@@ -236,9 +224,6 @@ class DeliberationCoordinator:
                 if trigger.trigger_type == DeliberationTriggerType.CONFLICTING_CLAIMS
             )
             report.completed_round_count = sum(1 for round_record in report.rounds if round_record.completed)
-            report.token_usage_source = self._token_source
-            if self._token_source == "estimated":
-                report.diagnostics.append("Deliberation token usage used conservative local estimates.")
         return report
 
     async def _run_round(
@@ -252,7 +237,6 @@ class DeliberationCoordinator:
             round_number=round_number,
         )
         report.rounds.append(round_record)
-        tokens_before_round = self._tokens_used
         messages_before = self._message_count()
         followups: List[DeliberationTrigger] = []
 
@@ -284,8 +268,6 @@ class DeliberationCoordinator:
             except asyncio.CancelledError:
                 round_record.termination_reason = DeliberationTerminationReason.TASK_CANCELLED
                 round_record.message_count = self._message_count() - messages_before
-                round_record.token_count = max(0, self._tokens_used - tokens_before_round)
-                round_record.cumulative_token_count = self._tokens_used
                 round_record.completed = False
                 raise
             round_record.exchange_ids.append(exchange.exchange_id)
@@ -326,8 +308,6 @@ class DeliberationCoordinator:
                 self._termination_hint = DeliberationTerminationReason.MAX_ROUNDS_REACHED
 
         round_record.message_count = self._message_count() - messages_before
-        round_record.token_count = max(0, self._tokens_used - tokens_before_round)
-        round_record.cumulative_token_count = self._tokens_used
         round_record.completed = self._termination_hint is None and round_record.termination_reason is None
         if not round_record.completed and round_record.termination_reason is None:
             round_record.termination_reason = self._termination_hint
@@ -429,25 +409,6 @@ class DeliberationCoordinator:
             "Respond only to the targeted deliberation request. Preserve uncertainty. "
             "Do not claim verification status and do not invent evidence."
         )
-        schema_text = json.dumps(DeliberationResponsePayload.model_json_schema(), sort_keys=True)
-        input_estimate = self.token_tracker.estimate_tokens(prompt + system_instruction + schema_text)
-        before = await self.token_tracker.get_summary()
-        remaining_task_tokens = self._remaining_task_tokens(before)
-        remaining_tokens = min(self.max_tokens - self._tokens_used, remaining_task_tokens)
-        output_limit = min(self.token_tracker.max_output_tokens_per_call, remaining_tokens - input_estimate)
-        if input_estimate > self.token_tracker.max_input_tokens_per_call or output_limit < 1:
-            exchange.diagnostic = (
-                f"Deliberation token budget exhausted before response dispatch "
-                f"(estimated_input={input_estimate}, remaining_task={remaining_task_tokens}, "
-                f"remaining_deliberation={self.max_tokens - self._tokens_used})."
-            )
-            report.diagnostics.append(exchange.diagnostic)
-            self._termination_hint = DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED
-            return exchange
-
-        exchange.estimated_input_tokens = input_estimate
-        exchange.reserved_output_tokens = max(0, output_limit)
-        exchange.reserved_total_tokens = input_estimate + max(0, output_limit)
         provider_calls_before = {
             record.call_id
             for record in self.token_tracker.get_provider_call_records(self.execution_id)
@@ -469,7 +430,6 @@ class DeliberationCoordinator:
                             model=target_agent.model_name,
                             temperature=target_agent.temperature,
                             timeout_seconds=remaining_seconds,
-                            max_tokens=output_limit,
                         ),
                         timeout=remaining_seconds,
                     )
@@ -498,34 +458,23 @@ class DeliberationCoordinator:
             exchange.diagnostic = "Targeted provider response timed out."
             report.diagnostics.append(exchange.diagnostic)
             self._termination_hint = DeliberationTerminationReason.TIMEOUT
-            estimate_if_unreconciled = False
-            return exchange
-        except LLMTokenBudgetExceededError:
-            exchange.diagnostic = "Shared task token budget exhausted during deliberation."
-            report.diagnostics.append(exchange.diagnostic)
-            self._termination_hint = DeliberationTerminationReason.TASK_BUDGET_EXHAUSTED
-            estimate_if_unreconciled = False
             return exchange
         except LLMBudgetExceededError:
             exchange.diagnostic = "Shared task call budget exhausted during deliberation."
             report.diagnostics.append(exchange.diagnostic)
             self._termination_hint = DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED
-            estimate_if_unreconciled = False
             return exchange
         except LLMError as error:
             exchange.diagnostic = f"Deliberation provider call failed ({type(error).__name__})."
             report.diagnostics.append(exchange.diagnostic)
             self._termination_hint = DeliberationTerminationReason.PROVIDER_FAILURE
-            estimate_if_unreconciled = False
             return exchange
         except Exception as error:
             exchange.diagnostic = f"Targeted response failed ({type(error).__name__})."
             report.diagnostics.append(exchange.diagnostic)
             self._termination_hint = DeliberationTerminationReason.AGENT_FAILURE
-            estimate_if_unreconciled = False
             return exchange
         finally:
-            after = await self.token_tracker.get_summary()
             provider_calls_after = self.token_tracker.get_provider_call_records(self.execution_id)
             attempt_records = [
                 record for record in provider_calls_after
@@ -533,21 +482,7 @@ class DeliberationCoordinator:
                 and record.stage == "deliberation"
                 and record.agent_id == target_agent.agent_id
             ]
-            self._capture_exchange_usage(exchange, before, after, attempt_records)
-            self._reconcile_tokens(
-                before,
-                after,
-                input_estimate + output_limit,
-                estimate_if_unreconciled=estimate_if_unreconciled,
-            )
-
-        if self._tokens_used > self.max_tokens:
-            diagnostic = (
-                f"Actual or conservatively estimated deliberation usage ({self._tokens_used}) exceeded "
-                f"MAX_DELIBERATION_TOKENS={self.max_tokens}; no further responses will be requested."
-            )
-            report.diagnostics.append(diagnostic)
-            self._termination_hint = DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED
+            self._capture_exchange_attempts(exchange, attempt_records)
 
         validation_error = self._validate_response(
             trigger,
@@ -636,19 +571,11 @@ class DeliberationCoordinator:
         return exchange
 
     @staticmethod
-    def _capture_exchange_usage(
+    def _capture_exchange_attempts(
         exchange: DeliberationExchange,
-        before: Dict[str, object],
-        after: Dict[str, object],
         records: Sequence[ProviderCallRecord],
     ) -> None:
-        """Attach per-exchange accounting deltas without recomputing report totals."""
-        before_accounted = int(before.get("accounted_total_tokens", before.get("total_tokens", 0)) or 0)
-        after_accounted = int(after.get("accounted_total_tokens", after.get("total_tokens", 0)) or 0)
-        before_estimated = int(before.get("estimated_tokens_without_usage", 0) or 0)
-        after_estimated = int(after.get("estimated_tokens_without_usage", 0) or 0)
-        exchange.tracker_accounted_token_delta = max(0, after_accounted - before_accounted)
-        exchange.tracker_estimated_token_delta = max(0, after_estimated - before_estimated)
+        """Attach per-exchange request status and failure metadata."""
         exchange.provider_attempts = [
             DeliberationProviderAttempt(
                 call_id=record.call_id,
@@ -656,17 +583,6 @@ class DeliberationCoordinator:
                 retry_number=record.retry_number,
                 max_retry_attempts=record.max_retry_attempts,
                 status=record.status,
-                reserved_input_tokens=record.estimated_prompt_tokens,
-                reserved_output_tokens=record.output_token_limit,
-                reserved_total_tokens=(
-                    record.estimated_prompt_tokens + record.output_token_limit
-                    if record.estimated_prompt_tokens is not None and record.output_token_limit is not None
-                    else None
-                ),
-                provider_prompt_tokens=record.prompt_tokens,
-                provider_candidate_tokens=record.candidate_tokens,
-                provider_total_tokens=record.total_tokens,
-                usage_source=record.usage_source,
                 error_category=record.error_category,
                 http_status_code=record.http_status_code,
                 provider_error_code=record.provider_error_code,
@@ -674,20 +590,6 @@ class DeliberationCoordinator:
             )
             for record in records
         ]
-
-        def known_sum(attribute: str) -> Optional[int]:
-            values = [getattr(record, attribute) for record in records]
-            known = [value for value in values if isinstance(value, int) and not isinstance(value, bool)]
-            return sum(known) if known else None
-
-        exchange.provider_prompt_tokens = known_sum("prompt_tokens")
-        exchange.provider_candidate_tokens = known_sum("candidate_tokens")
-        exchange.provider_total_tokens = known_sum("total_tokens")
-        sources = {record.usage_source for record in records}
-        if sources:
-            exchange.provider_usage_source = (
-                ProviderUsageSource.MIXED if len(sources) > 1 else next(iter(sources))
-            )
 
     def _reevaluate_response(
         self,
@@ -848,17 +750,8 @@ class DeliberationCoordinator:
         )
         if correlation in self._seen_correlations:
             return "Repeated correlation cycle was suppressed."
-        if self._termination_hint == DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED:
-            return "Deliberation token budget was exhausted before this trigger could run."
         if self._termination_hint == DeliberationTerminationReason.TIMEOUT or self._timed_out():
             return "Deliberation time budget was exhausted before this trigger could run."
-        if self._tokens_used >= self.max_tokens:
-            return "Maximum deliberation token budget was exhausted."
-        task_budget = self.token_tracker.get_summary_sync().get("local_task_token_budget")
-        if isinstance(task_budget, dict) and self._remaining_task_tokens(
-            self.token_tracker.get_summary_sync()
-        ) <= 0:
-            return "Local task token budget was exhausted before this trigger could run."
         if round_number > self.max_rounds:
             return "Maximum deliberation round count was reached."
         if self._message_count() + 2 > self.max_messages:
@@ -939,18 +832,6 @@ class DeliberationCoordinator:
             "evidence, a disagreement, or a handoff. Consensus is not evidence."
         )
 
-    def _remaining_task_tokens(self, summary: Dict[str, object]) -> int:
-        budget = summary.get("local_task_token_budget")
-        if isinstance(budget, dict):
-            remaining = int(budget.get("remaining_tokens", 0) or 0)
-            protected = budget.get("protected_essential_reserves", {})
-            if isinstance(protected, dict):
-                remaining -= sum(int(value or 0) for value in protected.values())
-            return max(0, remaining)
-
-        accounted = int(summary.get("accounted_total_tokens", summary.get("total_tokens", 0)) or 0)
-        return max(0, self.token_tracker.max_tokens_per_task - accounted)
-
     @staticmethod
     def _validate_response(
         trigger: DeliberationTrigger,
@@ -974,38 +855,6 @@ class DeliberationCoordinator:
         if not _same_claim_reference(response.claim_reference, trigger.claim_reference):
             return "Response claim reference did not match the trigger."
         return None
-
-    def _reconcile_tokens(
-        self,
-        before: Dict[str, object],
-        after: Dict[str, object],
-        estimate: int,
-        estimate_if_unreconciled: bool = True,
-    ) -> None:
-        before_total = int(before.get("accounted_total_tokens", before.get("total_tokens", 0)) or 0)
-        after_total = int(after.get("accounted_total_tokens", after.get("total_tokens", 0)) or 0)
-        delta = max(0, after_total - before_total)
-        if delta:
-            self._tokens_used += delta
-            provider_delta = int(after.get("provider_usage_requests", 0) or 0) - int(
-                before.get("provider_usage_requests", 0) or 0
-            )
-            estimated_delta = int(after.get("estimated_usage_requests", 0) or 0) - int(
-                before.get("estimated_usage_requests", 0) or 0
-            )
-            observed_source = (
-                "mixed" if provider_delta and estimated_delta
-                else "estimated" if estimated_delta
-                else "provider" if provider_delta
-                else "unknown"
-            )
-            if self._token_source == "unknown":
-                self._token_source = observed_source
-            elif observed_source != "unknown" and self._token_source != observed_source:
-                self._token_source = "mixed"
-        elif estimate_if_unreconciled:
-            self._tokens_used += estimate
-            self._token_source = "mixed" if self._token_source == "provider" else "estimated"
 
     def _message_count(self) -> int:
         return sum(

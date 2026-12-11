@@ -36,7 +36,6 @@ class BaselineResult(BaseSchema):
     answer: str
     execution_id: Optional[str] = None
     duration_seconds: float
-    token_usage: Dict[str, Any] = Field(default_factory=dict)
     model: str
     timestamp: str = Field(default_factory=utcnow_iso)
     success: bool = True
@@ -66,16 +65,12 @@ class SingleAgentBaseline:
         self.storage_mode = storage_mode or current_storage_mode()
 
     def benchmark_configuration(self) -> Dict[str, Any]:
-        tracker = self.client.get_token_tracker()
         return {
             "provider": self.client.__class__.__name__.replace("Client", "").lower(),
             "model": self.model or "unknown",
             "model_version": getattr(settings, "MODEL_VERSION", "unknown"),
             "provider_request_timeout_seconds": settings.PROVIDER_REQUEST_TIMEOUT_SECONDS,
             "temperature": self.temperature,
-            "input_token_limit": tracker.max_input_tokens_per_call,
-            "output_token_limit": tracker.max_output_tokens_per_call,
-            "task_token_budget": tracker.max_tokens_per_task,
             "call_budget": getattr(settings, "MAX_LLM_CALLS_PER_TASK", None),
         }
 
@@ -113,36 +108,24 @@ class SingleAgentBaseline:
             async with self.tracker.accounting_session(context, isolate_usage=True) as accounting_scope:
                 with self.tracker.call_context(execution_id=execution_id, stage="baseline"):
                     try:
-                        async with self.tracker.task_budget():
-                            try:
-                                with self.tracker.operation("baseline"):
-                                    answer = await self.client.generate_text(
-                                        prompt=task,
-                                        system_instruction=BASELINE_SYSTEM_PROMPT,
-                                        model=self.model,
-                                        temperature=self.temperature,
-                                    )
-                                success = bool(answer.strip())
-                                error = None if success else "Baseline provider returned empty output."
-                            except asyncio.CancelledError:
-                                accounting = accounting_scope.snapshot()
-                                raise
-                            except Exception as exc:
-                                logger.error("Single-agent baseline failed: %s", type(exc).__name__)
-                                answer = ""
-                                success = False
-                                error = _safe_error_diagnostic(exc)
-                            summary = await self.tracker.get_summary()
-                            accounting = accounting_scope.snapshot()
+                        with self.tracker.operation("baseline"):
+                            answer = await self.client.generate_text(
+                                prompt=task,
+                                system_instruction=BASELINE_SYSTEM_PROMPT,
+                                model=self.model,
+                                temperature=self.temperature,
+                            )
+                        success = bool(answer.strip())
+                        error = None if success else "Baseline provider returned empty output."
                     except asyncio.CancelledError:
+                        accounting = accounting_scope.snapshot()
                         raise
                     except Exception as exc:
                         logger.error("Single-agent baseline failed: %s", type(exc).__name__)
                         answer = ""
                         success = False
                         error = _safe_error_diagnostic(exc)
-                        summary = await self.tracker.get_summary()
-                        accounting = accounting_scope.snapshot()
+                    accounting = accounting_scope.snapshot()
 
                 duration = round(time.perf_counter() - start_time, 3)
                 result = BaselineResult(
@@ -150,7 +133,6 @@ class SingleAgentBaseline:
                     answer=answer,
                     execution_id=execution_id,
                     duration_seconds=duration,
-                    token_usage=summary,
                     model=self.model,
                     success=success,
                     error=error,
@@ -171,10 +153,7 @@ class SingleAgentBaseline:
                         component="baseline",
                         message=f"Baseline request failed ({error}).",
                     )
-                execution_record.finish(
-                    status="SUCCESS" if success else "FAILED",
-                    token_usage=summary,
-                )
+                execution_record.finish(status="SUCCESS" if success else "FAILED")
                 execution_record.save()
                 return result
         except asyncio.CancelledError as error:
@@ -187,10 +166,7 @@ class SingleAgentBaseline:
                 call.model_dump(mode="json") for call in records
             ]
             execution_record.record_error("baseline", "Baseline execution was cancelled.")
-            execution_record.finish(
-                status="CANCELLED",
-                token_usage=(accounting.token_usage if accounting else None),
-            )
+            execution_record.finish(status="CANCELLED")
             execution_record.save()
             raise
 

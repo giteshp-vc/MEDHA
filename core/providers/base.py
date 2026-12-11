@@ -65,14 +65,17 @@ class BaseLLMClient(ABC):
         is_fallback: bool = False,
         model: Optional[str],
         temperature: Optional[float],
-        output_token_limit: Optional[int],
         timeout_seconds: Optional[float],
-        estimated_prompt_tokens: Optional[int],
     ):
         """Create common telemetry around one actual provider transport attempt."""
         operator_model_version = MODEL_VERSION.strip() if MODEL_VERSION and MODEL_VERSION.strip() else None
         if operator_model_version and operator_model_version.casefold() == "unknown":
             operator_model_version = None
+        provider_name = getattr(
+            self,
+            "provider_name",
+            self.__class__.__name__.removesuffix("Client").lower(),
+        )
         return self.token_tracker.provider_call(
             attempt_number=attempt_number,
             retry_number=retry_number,
@@ -80,15 +83,11 @@ class BaseLLMClient(ABC):
             is_fallback=is_fallback,
             operator_model_version=operator_model_version,
             model_identifier_policy="provider_may_resolve_mutable_alias",
-            provider=self.__class__.__name__.removesuffix("Client").lower(),
+            provider=provider_name,
             model=model,
             model_version=None,
             temperature=temperature,
-            input_token_limit=self.token_tracker.max_input_tokens_per_call,
-            output_token_limit=output_token_limit,
             timeout_seconds=timeout_seconds,
-            estimated_prompt_tokens=estimated_prompt_tokens,
-            estimated_candidate_tokens=None,
         )
 
     async def execute_provider_request(
@@ -101,10 +100,7 @@ class BaseLLMClient(ABC):
         is_fallback: bool = False,
         model: Optional[str],
         temperature: Optional[float],
-        output_token_limit: int,
         timeout_seconds: Optional[float],
-        estimated_prompt_tokens: int,
-        usage_callback: Callable[[Any, Any], Awaitable[None]],
         attempt_recorders: Optional[list[Any]] = None,
     ) -> tuple[Any, Any]:
         """Run and account for exactly one wire request using the shared provider instrumentation."""
@@ -112,34 +108,28 @@ class BaseLLMClient(ABC):
         response_received = False
         call_recorder = None
         try:
-            async with self.token_tracker.track_call(
-                MAX_LLM_CALLS_PER_TASK,
-                estimated_input_tokens=estimated_prompt_tokens,
-                max_output_tokens=output_token_limit,
-            ):
-                async with self.provider_call(
-                    attempt_number=attempt_number,
-                    retry_number=retry_number,
-                    max_retry_attempts=max_retry_attempts,
-                    is_fallback=is_fallback,
-                    model=model,
-                    temperature=temperature,
-                    output_token_limit=output_token_limit,
-                    timeout_seconds=timeout_seconds,
-                    estimated_prompt_tokens=estimated_prompt_tokens,
-                ) as call_recorder:
-                    request_started = True
-                    if attempt_recorders is not None and call_recorder is not None:
-                        try:
-                            attempt_recorders.append(call_recorder)
-                        except Exception:
-                            pass
-                    response = await request()
-                    response_received = True
-                    if call_recorder is not None:
-                        call_recorder.set_response_metadata(response)
-                # The provider call succeeded even if local accounting later reports an over-budget response.
-                await usage_callback(response, call_recorder)
+            async with self.token_tracker.parallel_request_slot():
+                async with self.token_tracker.track_call(MAX_LLM_CALLS_PER_TASK):
+                    async with self.provider_call(
+                        attempt_number=attempt_number,
+                        retry_number=retry_number,
+                        max_retry_attempts=max_retry_attempts,
+                        is_fallback=is_fallback,
+                        model=model,
+                        temperature=temperature,
+                        timeout_seconds=timeout_seconds,
+                    ) as call_recorder:
+                        request_started = True
+                        if attempt_recorders is not None and call_recorder is not None:
+                            try:
+                                attempt_recorders.append(call_recorder)
+                            except Exception:
+                                pass
+                        response = await request()
+                        response_received = True
+                        if call_recorder is not None:
+                            call_recorder.set_response_metadata(response)
+                    await self.token_tracker.record_success()
             return response, call_recorder
         except asyncio.CancelledError:
             if request_started and not response_received:
@@ -149,21 +139,6 @@ class BaseLLMClient(ABC):
             if request_started and not response_received:
                 await self.token_tracker.record_failure()
             raise
-
-    @staticmethod
-    def record_provider_usage(
-        call_recorder: Any,
-        prompt_tokens: Optional[int],
-        candidate_tokens: Optional[int],
-        total_tokens: Optional[int],
-    ) -> None:
-        """Attach provider-reported usage best-effort without affecting a successful response."""
-        if call_recorder is None:
-            return
-        try:
-            call_recorder.set_provider_usage(prompt_tokens, candidate_tokens, total_tokens)
-        except Exception:
-            return
 
     @staticmethod
     def mark_timed_out_provider_calls(call_recorders: list[Any], error: Exception) -> None:

@@ -24,6 +24,7 @@ GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "").strip().lower()
 # Google Gemini Configuration (Optional Alternative)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
 MODEL_VERSION = os.getenv("MODEL_VERSION", "unknown")
 _PROVIDER_REQUEST_TIMEOUT_RAW = os.getenv("PROVIDER_REQUEST_TIMEOUT_SECONDS", "").strip()
 PROVIDER_REQUEST_TIMEOUT_SECONDS = (
@@ -39,8 +40,10 @@ MAX_RETRY_DELAY = float(os.getenv("MAX_RETRY_DELAY", "10.0"))
 
 # Multi-Agent Execution Configuration
 MAX_CONCURRENT_AGENTS = int(os.getenv("MAX_CONCURRENT_AGENTS", "4"))
+MAX_PARALLEL_LLM_REQUESTS = int(os.getenv("MAX_PARALLEL_LLM_REQUESTS", "2"))
 MAX_REPAIR_ITERATIONS = int(os.getenv("MAX_REPAIR_ITERATIONS", "2"))
 EXECUTION_TIMEOUT_SECONDS = float(os.getenv("EXECUTION_TIMEOUT_SECONDS", "180.0"))
+MEDHA_EXECUTION_MODE = os.getenv("MEDHA_EXECUTION_MODE", "full").strip().lower()
 
 # Verification & LLM Budget Configuration
 MAX_CLAIMS_PER_TASK = int(os.getenv("MAX_CLAIMS_PER_TASK", "50"))
@@ -48,13 +51,6 @@ REVIEW_BATCH_SIZE = int(os.getenv("REVIEW_BATCH_SIZE", "5"))
 MAX_REPAIR_CLAIMS_PER_ITERATION = int(os.getenv("MAX_REPAIR_CLAIMS_PER_ITERATION", "3"))
 MAX_LLM_CALLS_PER_TASK = int(os.getenv("MAX_LLM_CALLS_PER_TASK", "25"))
 MAX_OUTPUT_TOKENS_PER_CALL = int(os.getenv("MAX_OUTPUT_TOKENS_PER_CALL", "2048"))
-MAX_INPUT_TOKENS_PER_CALL = int(os.getenv("MAX_INPUT_TOKENS_PER_CALL", "12000"))
-# Optional provider tokens-per-minute cap (e.g. 8000 on Groq free tier); 0 disables output-limit fitting.
-PROVIDER_TOKENS_PER_MINUTE = int(os.getenv("PROVIDER_TOKENS_PER_MINUTE", "0"))
-MAX_TOKENS_PER_TASK = int(os.getenv("MAX_TOKENS_PER_TASK", "50000"))
-CLAIM_EXTRACTION_TOKEN_RESERVE = int(os.getenv("CLAIM_EXTRACTION_TOKEN_RESERVE", "4096"))
-VERIFICATION_TOKEN_RESERVE = int(os.getenv("VERIFICATION_TOKEN_RESERVE", "12288"))
-SYNTHESIS_TOKEN_RESERVE = int(os.getenv("SYNTHESIS_TOKEN_RESERVE", "12288"))
 
 # 'strict' requires registered evidence; 'general' also accepts well-established textbook knowledge.
 VERIFICATION_MODE = os.getenv("VERIFICATION_MODE", "strict").strip().lower()
@@ -69,7 +65,6 @@ MAX_DELIBERATION_ROUNDS = int(os.getenv("MAX_DELIBERATION_ROUNDS", "2"))
 MAX_EXCHANGES_PER_CLAIM = int(os.getenv("MAX_EXCHANGES_PER_CLAIM", "2"))
 MAX_DELIBERATION_MESSAGES = int(os.getenv("MAX_DELIBERATION_MESSAGES", "30"))
 MAX_DELIBERATION_MESSAGES_PER_AGENT = int(os.getenv("MAX_DELIBERATION_MESSAGES_PER_AGENT", "8"))
-MAX_DELIBERATION_TOKENS = int(os.getenv("MAX_DELIBERATION_TOKENS", "8192"))
 DELIBERATION_TIMEOUT_SECONDS = float(os.getenv("DELIBERATION_TIMEOUT_SECONDS", "90.0"))
 
 # Application & Logging Configuration
@@ -138,6 +133,8 @@ def validate_settings() -> bool:
 
     if MEDHA_STORAGE_MODE not in ("ephemeral", "persistent"):
         raise ValueError("MEDHA_STORAGE_MODE must be 'ephemeral' or 'persistent'.")
+    if MEDHA_EXECUTION_MODE not in ("lite", "balanced", "full"):
+        raise ValueError("MEDHA_EXECUTION_MODE must be 'lite', 'balanced', or 'full'.")
     if MEDHA_STORAGE_MODE == "ephemeral" and (not MEDHA_AUTO_CLEANUP or not MEDHA_CLEANUP_ON_FAILURE):
         raise ValueError("Ephemeral mode requires automatic cleanup on success and failure.")
     if MEDHA_WORKSPACE_TTL < 1 or MEDHA_PERSISTENT_RETENTION_DAYS < 1:
@@ -169,9 +166,10 @@ def validate_settings() -> bool:
             raise ValueError("GEMINI_API_KEY is missing from .env")
         if not GEMINI_MODEL:
             raise ValueError("GEMINI_MODEL is not configured.")
-
     if MAX_CONCURRENT_AGENTS < 1:
         raise ValueError("MAX_CONCURRENT_AGENTS must be at least 1.")
+    if MAX_PARALLEL_LLM_REQUESTS < 1:
+        raise ValueError("MAX_PARALLEL_LLM_REQUESTS must be at least 1.")
 
     if MAX_REPAIR_ITERATIONS < 0:
         raise ValueError("MAX_REPAIR_ITERATIONS cannot be negative.")
@@ -199,31 +197,9 @@ def validate_settings() -> bool:
     if MAX_OUTPUT_TOKENS_PER_CALL < 1:
         raise ValueError("MAX_OUTPUT_TOKENS_PER_CALL must be at least 1.")
 
-    if MAX_INPUT_TOKENS_PER_CALL < 1:
-        raise ValueError("MAX_INPUT_TOKENS_PER_CALL must be at least 1.")
-
-    if PROVIDER_TOKENS_PER_MINUTE < 0:
-        raise ValueError("PROVIDER_TOKENS_PER_MINUTE cannot be negative.")
-
     if GROQ_REASONING_EFFORT not in ("", "none", "default", "low", "medium", "high"):
         raise ValueError("GROQ_REASONING_EFFORT must be blank or one of: none, default, low, medium, high.")
 
-    if MAX_TOKENS_PER_TASK < 1:
-        raise ValueError("MAX_TOKENS_PER_TASK must be at least 1.")
-
-    essential_token_reserve = (
-        CLAIM_EXTRACTION_TOKEN_RESERVE + VERIFICATION_TOKEN_RESERVE + SYNTHESIS_TOKEN_RESERVE
-    )
-    if min(
-        CLAIM_EXTRACTION_TOKEN_RESERVE,
-        VERIFICATION_TOKEN_RESERVE,
-        SYNTHESIS_TOKEN_RESERVE,
-    ) < 0:
-        raise ValueError("Essential token reserves cannot be negative.")
-    if essential_token_reserve >= MAX_TOKENS_PER_TASK:
-        raise ValueError("Essential token reserves must be less than MAX_TOKENS_PER_TASK.")
-    if MAX_INPUT_TOKENS_PER_CALL + MAX_OUTPUT_TOKENS_PER_CALL > MAX_TOKENS_PER_TASK:
-        raise ValueError("Per-call input and output limits cannot exceed MAX_TOKENS_PER_TASK in total.")
     if MCP_MAX_ACTIVE_JOBS < 1:
         raise ValueError("MCP_MAX_ACTIVE_JOBS must be at least 1.")
     if MCP_MAX_RECORDS < 1:
@@ -238,8 +214,6 @@ def validate_settings() -> bool:
         raise ValueError("MAX_DELIBERATION_MESSAGES must be at least 1.")
     if MAX_DELIBERATION_MESSAGES_PER_AGENT < 1:
         raise ValueError("MAX_DELIBERATION_MESSAGES_PER_AGENT must be at least 1.")
-    if MAX_DELIBERATION_TOKENS < 1:
-        raise ValueError("MAX_DELIBERATION_TOKENS must be at least 1.")
     if DELIBERATION_TIMEOUT_SECONDS <= 0:
         raise ValueError("DELIBERATION_TIMEOUT_SECONDS must be positive.")
 

@@ -21,7 +21,6 @@ from utils.retry import (
     LLMBudgetExceededError,
     LLMRateLimitError,
     LLMTimeoutError,
-    LLMTokenBudgetExceededError,
     execute_with_retry,
 )
 from utils.token_tracker import TokenTracker
@@ -123,12 +122,7 @@ def make_response(trigger, response_type=DeliberationResponseType.CLARIFICATION,
 def make_coordinator(client, policy, **kwargs):
     factory, source, target = make_agents(client)
     bus = make_bus()
-    tracker = TokenTracker(
-        max_tokens_per_task=10000,
-        max_input_tokens_per_call=10000,
-        max_output_tokens_per_call=2048,
-        essential_token_reserves={},
-    )
+    tracker = TokenTracker(name="deliberation_test")
     coordinator = DeliberationCoordinator(
         execution_id="exec_coord",
         task_results=make_results(),
@@ -152,11 +146,7 @@ def make_hanging_tracked_coordinator(timeout_seconds):
     started = asyncio.Event()
 
     async def hang(**kwargs):
-        estimated_input = tracker.estimate_tokens(kwargs["prompt"] + kwargs["system_instruction"])
-        async with tracker.track_call(
-            estimated_input_tokens=estimated_input,
-            max_output_tokens=kwargs["max_tokens"],
-        ):
+        async with tracker.track_call(max_calls=25):
             async with tracker.provider_call(
                 attempt_number=1,
                 retry_number=0,
@@ -165,10 +155,7 @@ def make_hanging_tracked_coordinator(timeout_seconds):
                 model="target-model",
                 model_version=None,
                 temperature=kwargs["temperature"],
-                input_token_limit=tracker.max_input_tokens_per_call,
-                output_token_limit=kwargs["max_tokens"],
                 timeout_seconds=kwargs["timeout_seconds"],
-                estimated_prompt_tokens=estimated_input,
             ):
                 started.set()
                 try:
@@ -229,7 +216,7 @@ async def test_challenge_targets_only_intended_agent_without_rerunning_execute()
         "Request: Conflicting related claims.",
         "Request: CONFLICTING_CLAIMS: Conflicting related claims.",
     )
-    assert coordinator.token_tracker.estimate_tokens(legacy_prompt) > coordinator.token_tracker.estimate_tokens(prompt)
+    assert len(legacy_prompt) > len(prompt)
     source.execute.assert_not_called()
     target.execute.assert_not_called()
     assert len(report.exchanges) == 1
@@ -441,25 +428,9 @@ async def test_per_agent_message_limit_skips_additional_exchange():
     assert client.generate_structured.await_count == 1
 
 
-@pytest.mark.asyncio
-async def test_token_budget_exhaustion_stops_provider_call():
-    trigger = make_trigger()
-    client = MagicMock()
-    client.generate_structured = AsyncMock(return_value=make_response(trigger))
-    coordinator, _, _, _, _ = make_coordinator(client, StaticPolicy([trigger]), max_tokens=1)
-
-    report = await coordinator.run()
-
-    assert report.exchanges[0].response_message_id is None
-    assert "token budget" in report.exchanges[0].diagnostic.lower()
-    assert report.termination_reason == DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED
-    client.generate_structured.assert_not_awaited()
-
-
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
-        (LLMTokenBudgetExceededError("private task budget detail"), DeliberationTerminationReason.TASK_BUDGET_EXHAUSTED),
         (LLMBudgetExceededError("private call budget detail"), DeliberationTerminationReason.CALL_BUDGET_EXHAUSTED),
         (LLMRateLimitError("private provider detail", status_code=429), DeliberationTerminationReason.PROVIDER_FAILURE),
     ],
@@ -475,154 +446,8 @@ async def test_external_budget_and_provider_termination_reasons_are_distinct(err
 
     assert report.termination_reason == reason
     serialized = str(report.model_dump(mode="json"))
-    assert "private task budget detail" not in serialized
     assert "private call budget detail" not in serialized
     assert "private provider detail" not in serialized
-
-
-@pytest.mark.asyncio
-async def test_provider_usage_is_reconciled_and_estimates_are_preserved():
-    trigger = make_trigger()
-    client = MagicMock()
-    tracker_holder = {}
-
-    async def generate(**kwargs):
-        await tracker_holder["tracker"].add_usage(
-            prompt_tokens=3,
-            candidate_tokens=2,
-            total_tokens=5,
-            usage_available=True,
-        )
-        return make_response(trigger)
-
-    client.generate_structured = AsyncMock(side_effect=generate)
-    coordinator, _, tracker, _, _ = make_coordinator(client, StaticPolicy([trigger]))
-    tracker_holder["tracker"] = tracker
-
-    report = await coordinator.run()
-
-    assert report.total_tokens == 5
-    assert "provider" in tracker.get_summary_sync()["usage_source"]
-    assert report.rounds[0].token_count == report.total_tokens
-    assert report.rounds[0].cumulative_token_count == report.total_tokens
-    exchange = report.exchanges[0]
-    assert exchange.tracker_accounted_token_delta == report.total_tokens
-    assert exchange.provider_attempts == []
-
-
-@pytest.mark.asyncio
-async def test_failed_429_reservation_and_successful_retry_usage_are_separate():
-    trigger = make_trigger()
-    client = MagicMock()
-    coordinator, _, tracker, _, _ = make_coordinator(client, StaticPolicy([trigger]))
-    attempt_number = 0
-
-    async def generate(**kwargs):
-        async def send_one_attempt():
-            nonlocal attempt_number
-            attempt_number += 1
-            estimated_input = tracker.estimate_tokens(kwargs["prompt"] + kwargs["system_instruction"])
-            async with tracker.track_call(
-                estimated_input_tokens=estimated_input,
-                max_output_tokens=kwargs["max_tokens"],
-            ):
-                async with tracker.provider_call(
-                    attempt_number=attempt_number,
-                    retry_number=attempt_number - 1,
-                    max_retry_attempts=2,
-                    provider="groq",
-                    model="mock-model",
-                    model_version=None,
-                    temperature=kwargs["temperature"],
-                    input_token_limit=tracker.max_input_tokens_per_call,
-                    output_token_limit=kwargs["max_tokens"],
-                    timeout_seconds=kwargs["timeout_seconds"],
-                    estimated_prompt_tokens=estimated_input,
-                ) as recorder:
-                    if attempt_number == 1:
-                        await tracker.record_failure()
-                        raise LLMRateLimitError("synthetic 429", status_code=429)
-                    recorder.set_provider_usage(100, 50, 150)
-                    await tracker.add_usage(
-                        prompt_tokens=100,
-                        candidate_tokens=50,
-                        total_tokens=150,
-                        usage_available=True,
-                    )
-                    return make_response(trigger)
-
-        return await execute_with_retry(send_one_attempt, max_retries=1, initial_delay=0, max_delay=0)
-
-    client.generate_structured = AsyncMock(side_effect=generate)
-    report = await coordinator.run()
-
-    exchange = report.exchanges[0]
-    assert report.termination_reason == DeliberationTerminationReason.RESOLVED
-    assert len(exchange.provider_attempts) == 2
-    failed, succeeded = exchange.provider_attempts
-    assert [
-        str(getattr(attempt.status, "value", attempt.status))
-        for attempt in exchange.provider_attempts
-    ] == ["FAILED", "SUCCEEDED"]
-    assert [attempt.retry_number for attempt in exchange.provider_attempts] == [0, 1]
-    assert all(attempt.max_retry_attempts == 2 for attempt in exchange.provider_attempts)
-    assert failed.reserved_total_tokens == failed.reserved_input_tokens + failed.reserved_output_tokens
-    assert failed.provider_total_tokens is None
-    assert succeeded.provider_prompt_tokens == 100
-    assert succeeded.provider_candidate_tokens == 50
-    assert succeeded.provider_total_tokens == 150
-    assert exchange.tracker_estimated_token_delta == failed.reserved_total_tokens
-    assert exchange.tracker_accounted_token_delta == report.total_tokens
-    assert report.total_tokens == tracker.get_summary_sync()["accounted_total_tokens"]
-    assert tracker.get_summary_sync()["provider_usage_requests"] == 1
-    assert tracker.get_summary_sync()["failed_requests"] == 1
-
-
-@pytest.mark.asyncio
-async def test_missing_provider_usage_is_conservatively_estimated():
-    trigger = make_trigger()
-    client = MagicMock()
-    coordinator, _, tracker, _, _ = make_coordinator(client, StaticPolicy([trigger]))
-
-    async def generate(**kwargs):
-        async with tracker.track_call(
-            estimated_input_tokens=tracker.estimate_tokens(kwargs["prompt"]),
-            max_output_tokens=kwargs["max_tokens"],
-        ):
-            await tracker.add_usage(usage_available=False)
-        return make_response(trigger)
-
-    client.generate_structured = AsyncMock(side_effect=generate)
-
-    async with tracker.task_budget(essential_reserves={}):
-        report = await coordinator.run()
-
-    assert report.total_tokens is not None
-    assert report.total_tokens > 0
-    assert tracker.get_summary_sync()["usage_source"] == "estimated"
-
-
-@pytest.mark.asyncio
-async def test_actual_usage_over_deliberation_budget_stops_additional_calls():
-    first = make_trigger("exchange_1")
-    second = make_trigger("exchange_2", claim_reference="claim:exec_coord:T1:1")
-    client = MagicMock()
-    coordinator, _, tracker, _, _ = make_coordinator(
-        client,
-        StaticPolicy([first, second]),
-        max_tokens=3000,
-    )
-
-    async def generate(**kwargs):
-        await tracker.add_usage(prompt_tokens=3000, candidate_tokens=1000, total_tokens=4000)
-        return make_response(first)
-
-    client.generate_structured = AsyncMock(side_effect=generate)
-    report = await coordinator.run()
-
-    assert client.generate_structured.await_count == 1
-    assert report.termination_reason == DeliberationTerminationReason.TOKEN_BUDGET_EXHAUSTED
-    assert any("exceeded MAX_DELIBERATION_TOKENS" in item for item in report.diagnostics)
 
 
 @pytest.mark.asyncio
@@ -703,8 +528,6 @@ async def test_cancellation_returns_cancelled_report():
     assert report.exchange_count == 1
     assert report.completed_exchange_count == 0
     assert report.rounds[0].completed is False
-    assert report.rounds[0].token_count is not None
-    assert report.rounds[0].cumulative_token_count == report.total_tokens
     assert "PRIVATE" not in str(report.model_dump(mode="json"))
 
 
@@ -773,7 +596,6 @@ async def test_disagreement_is_preserved_and_agreement_does_not_change_claims():
     coordinator, bus, _, _, _ = make_coordinator(
         client,
         StaticPolicy([disagreement, agreement]),
-        max_tokens=20000,
     )
 
     report = await coordinator.run()
@@ -924,13 +746,6 @@ async def test_response_introduced_contradiction_targets_original_claim_owner():
         for trigger in report.triggers
     )
     assert report.completed_round_count == len(report.rounds)
-    assert sum(round_record.token_count or 0 for round_record in report.rounds) == report.total_tokens
-    assert all(
-        round_record.cumulative_token_count is not None
-        and round_record.token_count is not None
-        and round_record.cumulative_token_count >= round_record.token_count
-        for round_record in report.rounds
-    )
     assert len(policy_calls) >= 2
     assert "agent_unrelated" not in policy_calls[1]
     assert bus.get_history(task_id="exec_coord")[-1].sender_id == "agent_source"

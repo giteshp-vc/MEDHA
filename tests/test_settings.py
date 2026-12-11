@@ -9,19 +9,15 @@ def test_settings_load_defaults():
     assert settings.GROQ_MODEL == "openai/gpt-oss-20b"
     assert settings.GEMINI_MODEL is not None
     assert settings.MAX_CONCURRENT_AGENTS >= 1
+    assert settings.MAX_PARALLEL_LLM_REQUESTS >= 1
+    assert settings.MEDHA_EXECUTION_MODE in ("lite", "balanced", "full")
     assert settings.MAX_REPAIR_ITERATIONS >= 0
     assert settings.LOGS_DIR.exists()
-    assert settings.MAX_TOKENS_PER_TASK > 0
-    assert settings.MAX_INPUT_TOKENS_PER_CALL > 0
     assert settings.MAX_OUTPUT_TOKENS_PER_CALL > 0
-    assert settings.CLAIM_EXTRACTION_TOKEN_RESERVE >= 0
-    assert settings.VERIFICATION_TOKEN_RESERVE >= 0
-    assert settings.SYNTHESIS_TOKEN_RESERVE >= 0
     assert settings.MAX_DELIBERATION_ROUNDS == 2
     assert settings.MAX_EXCHANGES_PER_CLAIM == 2
     assert settings.MAX_DELIBERATION_MESSAGES == 30
     assert settings.MAX_DELIBERATION_MESSAGES_PER_AGENT == 8
-    assert settings.MAX_DELIBERATION_TOKENS == 8192
     assert settings.DELIBERATION_TIMEOUT_SECONDS == 90.0
 
 
@@ -109,6 +105,20 @@ def test_validate_settings_invalid_concurrency(monkeypatch):
     monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy_groq_key_123")
     monkeypatch.setattr(settings, "MAX_CONCURRENT_AGENTS", 0)
     with pytest.raises(ValueError, match="MAX_CONCURRENT_AGENTS must be at least 1"):
+        settings.validate_settings()
+
+
+def test_validate_settings_rejects_unknown_execution_mode(monkeypatch):
+    monkeypatch.setattr(settings, "MEDHA_EXECUTION_MODE", "unlimited")
+
+    with pytest.raises(ValueError, match="MEDHA_EXECUTION_MODE"):
+        settings.validate_settings()
+
+
+def test_validate_settings_rejects_unknown_execution_mode(monkeypatch):
+    monkeypatch.setattr(settings, "MEDHA_EXECUTION_MODE", "unlimited")
+
+    with pytest.raises(ValueError, match="MEDHA_EXECUTION_MODE"):
         settings.validate_settings()
 
 

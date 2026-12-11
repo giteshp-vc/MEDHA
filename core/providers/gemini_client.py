@@ -1,4 +1,3 @@
-import json
 from typing import Any, Optional, Type, TypeVar
 from google import genai
 from google.genai import types
@@ -75,40 +74,6 @@ class GeminiClient(BaseLLMClient):
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
-    async def _track_usage_from_response(self, response: Any, call_recorder: Any = None) -> None:
-        """Extract and record token usage metadata from response."""
-        usage = getattr(response, "usage_metadata", None)
-        prompt_value = getattr(usage, "prompt_token_count", None) if usage else None
-        candidate_value = getattr(usage, "candidates_token_count", None) if usage else None
-        total_value = getattr(usage, "total_token_count", None) if usage else None
-        cached_value = getattr(usage, "cached_content_token_count", None) if usage else None
-        prompt_tokens = prompt_value if isinstance(prompt_value, int) and not isinstance(prompt_value, bool) else None
-        candidate_tokens = candidate_value if isinstance(candidate_value, int) and not isinstance(candidate_value, bool) else None
-        total_tokens = total_value if isinstance(total_value, int) and not isinstance(total_value, bool) else None
-        cached_tokens = cached_value if isinstance(cached_value, int) and not isinstance(cached_value, bool) else None
-
-        self.record_provider_usage(call_recorder, prompt_tokens, candidate_tokens, total_tokens)
-        if call_recorder is not None and candidate_tokens is None:
-            try:
-                content = getattr(response, "text", None)
-                if isinstance(content, str):
-                    call_recorder.set_estimated_candidate_tokens(
-                        self.token_tracker.estimate_tokens(content)
-                    )
-            except Exception:
-                pass
-
-        await self.token_tracker.add_usage(
-            prompt_tokens=prompt_tokens or 0,
-            candidate_tokens=candidate_tokens or 0,
-            total_tokens=total_tokens or 0,
-            cached_tokens=cached_tokens or 0,
-            usage_available=any(
-                isinstance(value, int) and not isinstance(value, bool) and value > 0
-                for value in (prompt_tokens, candidate_tokens, total_tokens)
-            ),
-        )
-
     async def generate_text(
         self,
         prompt: str,
@@ -136,9 +101,6 @@ class GeminiClient(BaseLLMClient):
             max_output_tokens=output_limit,
             system_instruction=system_instruction if system_instruction else None,
         )
-        estimated_input_tokens = self.token_tracker.estimate_tokens(
-            prompt + (system_instruction or "")
-        )
         retry_attempt = 0
         attempt_recorders: dict[int, list[Any]] = {}
 
@@ -162,10 +124,7 @@ class GeminiClient(BaseLLMClient):
                 max_retry_attempts=max_retries + 1,
                 model=target_model,
                 temperature=temp,
-                output_token_limit=output_limit,
                 timeout_seconds=timeout_seconds,
-                estimated_prompt_tokens=estimated_input_tokens,
-                usage_callback=self._track_usage_from_response,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
             )
             if not response.text:
@@ -211,10 +170,6 @@ class GeminiClient(BaseLLMClient):
             response_schema=response_schema,
             system_instruction=system_instruction if system_instruction else None,
         )
-        estimated_schema = json.dumps(response_schema.model_json_schema(), sort_keys=True)
-        estimated_input_tokens = self.token_tracker.estimate_tokens(
-            prompt + (system_instruction or "") + estimated_schema
-        )
         retry_attempt = 0
         attempt_recorders: dict[int, list[Any]] = {}
 
@@ -238,10 +193,7 @@ class GeminiClient(BaseLLMClient):
                 max_retry_attempts=max_retries + 1,
                 model=target_model,
                 temperature=temp,
-                output_token_limit=output_limit,
                 timeout_seconds=timeout_seconds,
-                estimated_prompt_tokens=estimated_input_tokens,
-                usage_callback=self._track_usage_from_response,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
             )
 

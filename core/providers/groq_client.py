@@ -13,7 +13,6 @@ from config.settings import (
     MAX_RETRIES,
     MAX_RETRY_DELAY,
     PROVIDER_REQUEST_TIMEOUT_SECONDS,
-    PROVIDER_TOKENS_PER_MINUTE,
     TEMPERATURE,
     validate_settings,
 )
@@ -86,22 +85,6 @@ class GroqClient(BaseLLMClient):
         return self._client
 
     @staticmethod
-    def _fit_output_limit(estimated_input_tokens: int, output_limit: int) -> int:
-        """Shrink the output limit so input + output stays under the provider's per-minute token cap."""
-        if PROVIDER_TOKENS_PER_MINUTE <= 0:
-            return output_limit
-        # Local estimates can undercount the provider tokenizer; keep a 10% safety margin.
-        headroom = int(PROVIDER_TOKENS_PER_MINUTE * 0.9) - estimated_input_tokens
-        if headroom < 1:
-            from utils.retry import LLMTokenBudgetExceededError
-
-            raise LLMTokenBudgetExceededError(
-                "Estimated prompt leaves no output headroom under PROVIDER_TOKENS_PER_MINUTE; "
-                "reduce retrieved context or increase the configured provider cap."
-            )
-        return min(output_limit, headroom)
-
-    @staticmethod
     def _is_unsupported_format_error(err: Exception) -> bool:
         """Determine if an error explicitly indicates that response_format='json_object' is unsupported.
 
@@ -144,37 +127,6 @@ class GroqClient(BaseLLMClient):
         ]
         return any(kw in msg for kw in format_keywords)
 
-    async def _track_usage_from_response(self, response: Any, call_recorder: Any = None) -> None:
-        """Extract and record token usage metadata from Groq response."""
-        usage = getattr(response, "usage", None)
-        prompt_value = getattr(usage, "prompt_tokens", None) if usage else None
-        candidate_value = getattr(usage, "completion_tokens", None) if usage else None
-        total_value = getattr(usage, "total_tokens", None) if usage else None
-        prompt_tokens = prompt_value if isinstance(prompt_value, int) and not isinstance(prompt_value, bool) else None
-        candidate_tokens = candidate_value if isinstance(candidate_value, int) and not isinstance(candidate_value, bool) else None
-        total_tokens = total_value if isinstance(total_value, int) and not isinstance(total_value, bool) else None
-
-        self.record_provider_usage(call_recorder, prompt_tokens, candidate_tokens, total_tokens)
-        if call_recorder is not None and candidate_tokens is None:
-            try:
-                content = response.choices[0].message.content if response.choices else None
-                if isinstance(content, str):
-                    call_recorder.set_estimated_candidate_tokens(
-                        self.token_tracker.estimate_tokens(content)
-                    )
-            except Exception:
-                pass
-
-        await self.token_tracker.add_usage(
-            prompt_tokens=prompt_tokens or 0,
-            candidate_tokens=candidate_tokens or 0,
-            total_tokens=total_tokens or 0,
-            usage_available=any(
-                isinstance(value, int) and not isinstance(value, bool) and value > 0
-                for value in (prompt_tokens, candidate_tokens, total_tokens)
-            ),
-        )
-
     async def generate_text(
         self,
         prompt: str,
@@ -202,10 +154,6 @@ class GroqClient(BaseLLMClient):
         if system_instruction:
             messages.append({"role": "system", "content": system_instruction})
         messages.append({"role": "user", "content": prompt})
-        estimated_input_tokens = self.token_tracker.estimate_tokens(
-            "\n".join(message["content"] for message in messages)
-        )
-        output_limit = self._fit_output_limit(estimated_input_tokens, output_limit)
         retry_attempt = 0
         wire_attempt = 0
         attempt_recorders: Dict[int, List[Any]] = {}
@@ -238,10 +186,7 @@ class GroqClient(BaseLLMClient):
                 max_retry_attempts=max_retries + 1,
                 model=target_model,
                 temperature=temp,
-                output_token_limit=output_limit,
                 timeout_seconds=timeout_seconds,
-                estimated_prompt_tokens=estimated_input_tokens,
-                usage_callback=self._track_usage_from_response,
                 attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
             )
 
@@ -299,10 +244,6 @@ class GroqClient(BaseLLMClient):
             {"role": "system", "content": full_system},
             {"role": "user", "content": f"{prompt}\n\nPlease output valid JSON matching the schema."},
         ]
-        estimated_input_tokens = self.token_tracker.estimate_tokens(
-            "\n".join(message["content"] for message in messages)
-        )
-        output_limit = self._fit_output_limit(estimated_input_tokens, output_limit)
         retry_attempt = 0
         wire_attempt = 0
         attempt_recorders: Dict[int, List[Any]] = {}
@@ -347,10 +288,7 @@ class GroqClient(BaseLLMClient):
                     is_fallback=not use_json_mode,
                     model=target_model,
                     temperature=temp,
-                    output_token_limit=output_limit,
                     timeout_seconds=timeout_seconds,
-                    estimated_prompt_tokens=estimated_input_tokens,
-                    usage_callback=self._track_usage_from_response,
                     attempt_recorders=attempt_recorders.setdefault(retry_attempt, []),
                 )
 
